@@ -140,6 +140,51 @@ def test_parse_retry_after_and_backoff() -> None:
     ctrl.wait_if_needed(threading.Event())
 
 
+def test_circuit_breaker_trips_and_resets() -> None:
+    stop = threading.Event()
+    cb = main.CircuitBreaker(threshold=3)
+    assert cb.record_failure(stop) is False
+    assert cb.record_failure(stop) is False
+    cb.record_success()
+    assert cb.record_failure(stop) is False
+    assert cb.record_failure(stop) is False
+    assert cb.record_failure(stop) is True
+    assert cb.tripped is True
+    assert stop.is_set() is True
+
+
+def test_histogram_stdev_config_and_html_export(tmp_path: Path) -> None:
+    m = main.Metrics()
+    for lat in (10.0, 20.0, 30.0, 40.0):
+        m.record_response(200, lat, 50, "HTTP/1.1")
+    summary = m.summary(fast=False)
+    assert summary["stdev_ms"] > 0.0
+    assert "latency_histogram" in summary
+    assert sum(b["count"] for b in summary["latency_histogram"]) == 4
+
+    html_path = tmp_path / "report.html"
+    main.export_html(html_path, {**summary, "target": "https://example.com", "method": "GET"})
+    content = html_path.read_text(encoding="utf-8")
+    assert "Relatório de Benchmark HTTP/HTTPS" in content
+    assert "https://example.com" in content
+
+    cfg_path = tmp_path / "bench.json"
+    cfg_path.write_text(json.dumps({"url": "https://cfg.local", "concurrency": 25}), encoding="utf-8")
+    parser = main.build_arg_parser()
+    cli_args = parser.parse_args(["--config", str(cfg_path), "-m", "POST"])
+    merged = main.load_config_overrides(str(cfg_path), cli_args, parser)
+    assert merged.url == "https://cfg.local"
+    assert merged.concurrency == 25
+    assert merged.method == "POST"
+
+
+def test_concurrency_upper_bound_validation() -> None:
+    parser = main.build_arg_parser()
+    bad_args = parser.parse_args(["https://example.com", "-c", str(main.MAX_CONCURRENCY + 1)])
+    with pytest.raises(ValueError):
+        main.run_load_test(bad_args)
+
+
 def test_build_arg_parser_flags() -> None:
     parser = main.build_arg_parser()
     args = parser.parse_args(

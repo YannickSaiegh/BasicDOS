@@ -14,9 +14,9 @@ Motor de alta performance para testes de carga **HTTP/HTTPS** em Python com pool
 ## Funcionalidades
 
 - **Alta Performance em HTTP & HTTPS**: Utiliza `urllib3.PoolManager` com reutilização de sockets/TLS (`Connection: keep-alive`) e streaming de chunks sem buffer em RAM, separado da thread da UI para nunca travar o painel.
-- **Métricas Completas em Tempo Real (`rich`)**: Total de pedidos, breakdown exato por código HTTP (`status_codes`), `2xx / 3xx / 4xx / 5xx`, timeouts, falhas de ligação/TLS, volume transferido (`MB` e `MB/s`), RPS atual, latência **`min / avg / max`** e percentis **`p50 / p95 / p99`**.
-- **Controlo de Carga**: Concorrência configurável (`-c`), número exato de pedidos (`-n` com `RequestBudget`), duração (`-d`), `--warmup`, `--ramp-up`, `--max-rps` e backoff opcional `--respect-retry-after`.
-- **Autenticação & Payloads**: Suporte nativo a `--bearer <token>`, `--basic-auth <user:pass>`, `-H` (headers personalizados), `--data` e `--data-file`.
+- **Métricas Completas em Tempo Real (`rich`)**: Total de pedidos, breakdown exato por código HTTP (`status_codes`), `2xx / 3xx / 4xx / 5xx`, timeouts, falhas de ligação/TLS, volume transferido (`MB` e `MB/s`), RPS atual, latência **`min / avg / stdev / max`**, percentis **`p50 / p95 / p99`** e **histograma visual de latência**.
+- **Controlo de Carga & Fiabilidade**: Concorrência configurável (`1`–`200`), número exato de pedidos (`-n` com `RequestBudget`), duração (`-d`), `--warmup`, `--ramp-up`, `--max-rps`, `--respect-retry-after` e **circuit breaker** automático (`--max-consecutive-errors`).
+- **Autenticação, Perfis JSON & Relatórios**: Suporte a `--config perfil.json`, `--bearer`, `--basic-auth`, `-H`, `--data` / `--data-file`, e exportação em **JSON (`-o`)**, **CSV (`--csv`)** e **HTML autónomo (`--html`)**.
 - **Modo Interativo + CLI / CI (`--quiet` & `--max-error-rate`)**: Corre `python main.py` para usar o menu numerado, ou integra em pipelines CI com saída JSON e verificação de SLO.
 
 ---
@@ -78,8 +78,9 @@ python main.py https://api.meu-servidor.local/events \
 | Flag | Descrição | Padrão |
 | :--- | :--- | :--- |
 | `url` | URL alvo (se omitires esquema, usa `https://`) | *(interativo)* |
+| `--config` | Carregar perfil de benchmark a partir de ficheiro JSON | `None` |
 | `-m`, `--method` | Método HTTP (`GET`, `POST`, `PUT`, `DELETE`, `HEAD`) | `GET` |
-| `-c`, `--concurrency` | Workers simultâneos no pool keep-alive | `50` |
+| `-c`, `--concurrency` | Workers simultâneos no pool keep-alive (`1`–`200`) | `50` |
 | `-n`, `--requests` | Número total exato de pedidos (`0` = sem limite fixo) | `0` |
 | `-t`, `--timeout` | Timeout de ligação/leitura por pedido em segundos | `5.0` |
 | `-d`, `--duration` | Duração máxima em segundos (`0` = até `Ctrl+C`) | `0.0` |
@@ -88,6 +89,7 @@ python main.py https://api.meu-servidor.local/events \
 | `--max-rps` | Limite global aproximado de RPS (`0` = sem limite) | `0.0` |
 | `--respect-retry-after` | Pausar automaticamente em respostas `429/503` com `Retry-After` | `False` |
 | `--max-error-rate` | Limite de taxa de erro (`0-100%`) para CI (código de saída `2`) | `None` |
+| `--max-consecutive-errors` | Circuit breaker após N falhas seguidas (`0` = desativar) | `50` |
 | `-H`, `--header` | Cabeçalho extra no formato `Chave:Valor` (repetível) | `[]` |
 | `--bearer` | Token Bearer para cabeçalho `Authorization` | `None` |
 | `--basic-auth` | Credenciais Basic Auth (`utilizador:password`) | `None` |
@@ -98,6 +100,7 @@ python main.py https://api.meu-servidor.local/events \
 | `-q`, `--quiet` | Modo silencioso sem painel interativo (saída JSON) | `False` |
 | `-o`, `--output` | Guardar resumo final em ficheiro JSON | `None` |
 | `--csv` | Guardar/anexar resumo final em ficheiro CSV | `None` |
+| `--html` | Guardar relatório visual autónomo em HTML | `None` |
 
 ---
 

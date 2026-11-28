@@ -1,8 +1,10 @@
 import argparse
 import base64
 import csv
+import html
 import itertools
 import json
+import math
 import os
 import signal
 import ssl
@@ -30,6 +32,7 @@ from rich.table import Table
 console = Console()
 MAX_LATENCY_SAMPLES = 50_000
 LIVE_PERCENTILE_WINDOW = 4_096
+MAX_CONCURRENCY = 200
 
 
 def clear_screen() -> None:
@@ -212,12 +215,14 @@ def interactive_wizard() -> argparse.Namespace:
             ("none", "Não guardar ficheiro"),
             ("json", "Guardar em load_report.json"),
             ("csv", "Guardar em load_report.csv"),
-            ("both", "Guardar em JSON e CSV"),
+            ("html", "Guardar em load_report.html"),
+            ("all", "Guardar em JSON, CSV e HTML"),
         ],
         default_idx=1,
     )
 
     return argparse.Namespace(
+        config=None,
         url=raw_url,
         method=method,
         concurrency=int(concurrency_str),
@@ -229,6 +234,7 @@ def interactive_wizard() -> argparse.Namespace:
         max_rps=float(max_rps_str),
         respect_retry_after=False,
         max_error_rate=None,
+        max_consecutive_errors=50,
         header=headers,
         bearer=None,
         basic_auth=None,
@@ -237,8 +243,9 @@ def interactive_wizard() -> argparse.Namespace:
         follow_redirects=(follow_redirects_str == "true"),
         insecure=(insecure_str == "true"),
         quiet=False,
-        output="load_report.json" if output_choice in {"json", "both"} else None,
-        csv="load_report.csv" if output_choice in {"csv", "both"} else None,
+        output="load_report.json" if output_choice in {"json", "all"} else None,
+        csv="load_report.csv" if output_choice in {"csv", "all"} else None,
+        html="load_report.html" if output_choice in {"html", "all"} else None,
     )
 
 
@@ -318,6 +325,33 @@ def parse_retry_after(header_val: str | None, default_sec: float = 1.0) -> float
         return default_sec
 
 
+class CircuitBreaker:
+    """Interrompe automaticamente o teste após N falhas consecutivas de rede/timeout."""
+
+    __slots__ = ("threshold", "_consecutive", "tripped", "_lock")
+
+    def __init__(self, threshold: int) -> None:
+        self.threshold = threshold
+        self._consecutive = 0
+        self.tripped = False
+        self._lock = threading.Lock()
+
+    def record_success(self) -> None:
+        with self._lock:
+            self._consecutive = 0
+
+    def record_failure(self, stop_event: threading.Event) -> bool:
+        if self.threshold <= 0:
+            return False
+        with self._lock:
+            self._consecutive += 1
+            if self._consecutive >= self.threshold:
+                self.tripped = True
+                stop_event.set()
+                return True
+        return False
+
+
 class RequestBudget:
     """Contador thread-safe para garantir número exato de pedidos (-n) sem overshoot."""
 
@@ -351,6 +385,8 @@ class Metrics:
     max_latency_ms: float | None = None
     _latency_sum_ms: float = 0.0
     _latency_count: int = 0
+    _welford_mean: float = 0.0
+    _welford_m2: float = 0.0
     _cached_pct_key: tuple[int, bool] = (-1, False)
     _cached_pct: tuple[float, float, float] = (0.0, 0.0, 0.0)
     latencies_ms: deque[float] = field(default_factory=lambda: deque(maxlen=MAX_LATENCY_SAMPLES))
@@ -376,6 +412,8 @@ class Metrics:
             self.max_latency_ms = None
             self._latency_sum_ms = 0.0
             self._latency_count = 0
+            self._welford_mean = 0.0
+            self._welford_m2 = 0.0
             self._cached_pct_key = (-1, False)
             self._cached_pct = (0.0, 0.0, 0.0)
             self.latencies_ms.clear()
@@ -388,6 +426,9 @@ class Metrics:
             self.total_requests += 1
             self._latency_sum_ms += elapsed_ms
             self._latency_count += 1
+            delta = elapsed_ms - self._welford_mean
+            self._welford_mean += delta / self._latency_count
+            self._welford_m2 += delta * (elapsed_ms - self._welford_mean)
             self.latencies_ms.append(elapsed_ms)
             self.bytes_received += num_bytes
             self.status_codes[status_code] = self.status_codes.get(status_code, 0) + 1
@@ -449,6 +490,7 @@ class Metrics:
             max_ms = self.max_latency_ms if self.max_latency_ms is not None else 0.0
             lat_sum = self._latency_sum_ms
             lat_cnt = self._latency_count
+            welford_m2 = self._welford_m2
             start_perf = self.start_perf
             http_ver = self.last_http_version
             ev_code = self.last_event_code
@@ -478,12 +520,19 @@ class Metrics:
                 self._cached_pct_key = cache_key
                 self._cached_pct = (p50_ms, p95_ms, p99_ms)
 
+        histogram: list[dict[str, Any]] | None = None
+        if not fast:
+            with self._lock:
+                hist_samples = list(self.latencies_ms)
+            histogram = build_histogram_buckets(hist_samples, bins=8)
+
         elapsed = max(time.perf_counter() - start_perf, 1e-6)
         rps = total / elapsed
         mb_received = bytes_rx / (1024 * 1024)
         mb_per_sec = mb_received / elapsed
         success_rate = (s2 / total * 100.0) if total else 0.0
         avg_ms = (lat_sum / lat_cnt) if lat_cnt else 0.0
+        stdev_ms = math.sqrt(welford_m2 / lat_cnt) if lat_cnt >= 2 else 0.0
 
         return {
             "total_requests": total,
@@ -502,6 +551,7 @@ class Metrics:
             "success_rate_pct": round(success_rate, 2),
             "min_ms": round(min_ms, 2),
             "avg_ms": round(avg_ms, 2),
+            "stdev_ms": round(stdev_ms, 2),
             "max_ms": round(max_ms, 2),
             "p50_ms": round(p50_ms, 2),
             "p95_ms": round(p95_ms, 2),
@@ -509,6 +559,7 @@ class Metrics:
             "http_version": http_ver,
             "last_event_code": ev_code,
             "last_event": ev_detail,
+            **({"latency_histogram": histogram} if histogram is not None else {}),
         }
 
 
@@ -569,6 +620,31 @@ def load_request_body(data: str | None, data_file: str | None) -> str | None:
     return data
 
 
+def build_histogram_buckets(samples: list[float], bins: int = 8) -> list[dict[str, Any]]:
+    """Agrupa amostras de latência (ms) em intervalos uniformes para visualização."""
+    if not samples or bins < 1:
+        return []
+    lo = min(samples)
+    hi = max(samples)
+    if math.isclose(lo, hi):
+        return [{"range_ms": f"{lo:.1f}-{hi:.1f}", "count": len(samples)}]
+
+    width = (hi - lo) / bins
+    counts = [0] * bins
+    for val in samples:
+        idx = int((val - lo) / width)
+        if idx >= bins:
+            idx = bins - 1
+        counts[idx] += 1
+
+    buckets: list[dict[str, Any]] = []
+    for i, count in enumerate(counts):
+        b_lo = lo + i * width
+        b_hi = lo + (i + 1) * width
+        buckets.append({"range_ms": f"{b_lo:.1f}-{b_hi:.1f}", "count": count})
+    return buckets
+
+
 def export_csv(path: Path, result: dict[str, Any]) -> None:
     row: dict[str, Any] = {}
     for key, value in result.items():
@@ -583,6 +659,100 @@ def export_csv(path: Path, result: dict[str, Any]) -> None:
         if not file_exists:
             writer.writeheader()
         writer.writerow(row)
+
+
+def export_html(path: Path, result: dict[str, Any]) -> None:
+    """Gera um relatório HTML autónomo (dark mode) com KPIs e histograma de latência."""
+    target = html.escape(str(result.get("target", "-")))
+    method = html.escape(str(result.get("method", "GET")))
+    timestamp = html.escape(str(result.get("timestamp_utc", "-")))
+    status_codes = result.get("status_codes", {})
+    status_rows = "".join(
+        f"<tr><td>HTTP {html.escape(str(k))}</td><td>{int(v):,}</td></tr>"
+        for k, v in (status_codes.items() if isinstance(status_codes, dict) else [])
+    ) or "<tr><td colspan='2'>Sem respostas HTTP registadas</td></tr>"
+
+    hist = result.get("latency_histogram", [])
+    max_bucket = max((int(b["count"]) for b in hist), default=1) if isinstance(hist, list) else 1
+    hist_rows = ""
+    if isinstance(hist, list) and hist:
+        for b in hist:
+            cnt = int(b["count"])
+            pct_w = (cnt / max_bucket) * 100.0 if max_bucket else 0.0
+            rng = html.escape(str(b["range_ms"]))
+            hist_rows += (
+                f"<tr><td>{rng} ms</td><td>{cnt:,}</td>"
+                f"<td><div class='bar' style='width:{pct_w:.1f}%'></div></td></tr>"
+            )
+    else:
+        hist_rows = "<tr><td colspan='3'>Sem amostras de latência</td></tr>"
+
+    doc = f"""<!DOCTYPE html>
+<html lang="pt">
+<head>
+<meta charset="utf-8">
+<title>Relatório de Benchmark — BasicDOS</title>
+<style>
+  body {{ font-family: system-ui, -apple-system, sans-serif; background: #0d1117; color: #e6edf3; margin: 2rem; }}
+  h1 {{ color: #58a6ff; margin-bottom: 0.25rem; }}
+  .meta {{ color: #8b949e; margin-bottom: 1.5rem; font-size: 0.9rem; }}
+  .grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 1rem; margin-bottom: 2rem; }}
+  .card {{ background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 1rem; }}
+  .card .label {{ color: #8b949e; font-size: 0.8rem; text-transform: uppercase; }}
+  .card .val {{ font-size: 1.5rem; font-weight: 700; margin-top: 0.35rem; color: #f0f6fc; }}
+  table {{ width: 100%; border-collapse: collapse; background: #161b22; border: 1px solid #30363d; border-radius: 8px; overflow: hidden; margin-bottom: 1.5rem; }}
+  th, td {{ padding: 0.65rem 1rem; border-bottom: 1px solid #21262d; text-align: left; }}
+  th {{ background: #21262d; color: #58a6ff; font-size: 0.85rem; }}
+  .bar {{ height: 12px; background: linear-gradient(90deg, #238636, #58a6ff); border-radius: 4px; }}
+  footer {{ color: #8b949e; font-size: 0.8rem; margin-top: 2rem; }}
+</style>
+</head>
+<body>
+  <h1>Relatório de Benchmark HTTP/HTTPS</h1>
+  <div class="meta">Alvo: <strong>{method} {target}</strong> &bull; Gerado em {timestamp}</div>
+  <div class="grid">
+    <div class="card"><div class="label">Total Pedidos</div><div class="val">{int(result.get("total_requests", 0)):,}</div></div>
+    <div class="card"><div class="label">RPS Médio</div><div class="val">{result.get("rps", 0)}</div></div>
+    <div class="card"><div class="label">Taxa 2xx</div><div class="val">{result.get("success_rate_pct", 0)}%</div></div>
+    <div class="card"><div class="label">Latência Média</div><div class="val">{result.get("avg_ms", 0)} ms</div></div>
+    <div class="card"><div class="label">Desvio Padrão</div><div class="val">{result.get("stdev_ms", 0)} ms</div></div>
+    <div class="card"><div class="label">p50 / p95 / p99</div><div class="val">{result.get("p50_ms", 0)} / {result.get("p95_ms", 0)} / {result.get("p99_ms", 0)} ms</div></div>
+  </div>
+  <h2>Códigos HTTP</h2>
+  <table><thead><tr><th>Código</th><th>Contagem</th></tr></thead><tbody>{status_rows}</tbody></table>
+  <h2>Distribuição de Latência</h2>
+  <table><thead><tr><th>Intervalo</th><th>Pedidos</th><th>Proporção</th></tr></thead><tbody>{hist_rows}</tbody></table>
+  <footer>BasicDOS Benchmark Report &mdash; Made by TrionixDev</footer>
+</body>
+</html>
+"""
+    path.write_text(doc, encoding="utf-8")
+
+
+def load_config_overrides(
+    config_path: str,
+    args: argparse.Namespace,
+    parser: argparse.ArgumentParser,
+) -> argparse.Namespace:
+    """Aplica parâmetros de um ficheiro JSON quando não foram sobrescritos na CLI."""
+    path = Path(config_path)
+    if not path.is_file():
+        raise ValueError(f"Ficheiro --config não encontrado: {config_path}")
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"JSON inválido em --config: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise ValueError("O ficheiro --config deve conter um objeto JSON.")
+
+    defaults = vars(parser.parse_args([]))
+    merged = vars(args).copy()
+    for key, val in raw.items():
+        if key not in defaults or key == "config":
+            raise ValueError(f"Chave desconhecida em --config: {key}")
+        if merged.get(key) == defaults.get(key):
+            merged[key] = val
+    return argparse.Namespace(**merged)
 
 
 def _format_last_event(data: dict[str, Any]) -> str:
@@ -670,6 +840,7 @@ def worker_loop(
     rate_limiter: TokenBucketRateLimiter | None,
     budget: RequestBudget | None,
     backoff: BackoffController | None,
+    circuit_breaker: CircuitBreaker | None,
     start_delay: float,
 ) -> None:
     perf_counter = time.perf_counter
@@ -712,6 +883,9 @@ def worker_loop(
                 num_bytes += len(chunk)
             elapsed_ms = (perf_counter() - t0) * 1000.0
 
+            if circuit_breaker is not None:
+                circuit_breaker.record_success()
+
             if backoff is not None and resp.status in {429, 503}:
                 delay = parse_retry_after(resp.headers.get("Retry-After"), default_sec=1.0)
                 backoff.trigger(delay)
@@ -726,6 +900,8 @@ def worker_loop(
         except urllib3.exceptions.TimeoutError:
             if is_warmed():
                 metrics.record_timeout()
+                if circuit_breaker is not None:
+                    circuit_breaker.record_failure(stop_event)
         except (urllib3.exceptions.NewConnectionError, urllib3.exceptions.SSLError, urllib3.exceptions.MaxRetryError) as exc:
             if is_warmed():
                 if isinstance(exc, urllib3.exceptions.MaxRetryError) and isinstance(
@@ -734,9 +910,13 @@ def worker_loop(
                     metrics.record_timeout()
                 else:
                     metrics.record_conn_error()
+                if circuit_breaker is not None:
+                    circuit_breaker.record_failure(stop_event)
         except Exception as exc:
             if is_warmed():
                 metrics.record_other_error(str(exc))
+                if circuit_breaker is not None:
+                    circuit_breaker.record_failure(stop_event)
         finally:
             if resp is not None:
                 try:
@@ -746,8 +926,8 @@ def worker_loop(
 
 
 def run_load_test(args: argparse.Namespace) -> dict[str, Any]:
-    if args.concurrency < 1:
-        raise ValueError("A concorrência (-c) deve ser >= 1.")
+    if not (1 <= args.concurrency <= MAX_CONCURRENCY):
+        raise ValueError(f"A concorrência (-c) deve estar entre 1 e {MAX_CONCURRENCY}.")
     if args.timeout <= 0:
         raise ValueError("O timeout (-t) deve ser > 0.")
     if args.max_rps < 0:
@@ -762,6 +942,9 @@ def run_load_test(args: argparse.Namespace) -> dict[str, Any]:
     max_error_rate = getattr(args, "max_error_rate", None)
     if max_error_rate is not None and not (0.0 <= max_error_rate <= 100.0):
         raise ValueError("--max-error-rate deve estar entre 0 e 100.")
+    max_consecutive_errors = int(getattr(args, "max_consecutive_errors", 50))
+    if max_consecutive_errors < 0:
+        raise ValueError("--max-consecutive-errors não pode ser negativo.")
 
     url = normalize_url(args.url)
     headers = apply_auth_headers(
@@ -781,6 +964,7 @@ def run_load_test(args: argparse.Namespace) -> dict[str, Any]:
     rate_limiter = TokenBucketRateLimiter(args.max_rps) if args.max_rps > 0 else None
     budget = RequestBudget(args.requests) if args.requests > 0 else None
     backoff = BackoffController() if respect_retry_after else None
+    circuit_breaker = CircuitBreaker(max_consecutive_errors) if max_consecutive_errors > 0 else None
 
     if args.insecure:
         urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -865,6 +1049,7 @@ def run_load_test(args: argparse.Namespace) -> dict[str, Any]:
                     rate_limiter,
                     budget,
                     backoff,
+                    circuit_breaker,
                     (idx / concurrency) * ramp_up if ramp_up > 0 else 0.0,
                 )
                 for idx in range(concurrency)
@@ -903,9 +1088,25 @@ def run_load_test(args: argparse.Namespace) -> dict[str, Any]:
     final_data["warmup_sec"] = args.warmup
     final_data["ramp_up_sec"] = ramp_up
     final_data["respect_retry_after"] = respect_retry_after
+    final_data["circuit_breaker_tripped"] = bool(circuit_breaker and circuit_breaker.tripped)
     final_data["author"] = "TrionixDev"
     final_data["timestamp_utc"] = datetime.now(timezone.utc).isoformat()
     return final_data
+
+
+def build_histogram_table(hist: list[dict[str, Any]]) -> Table:
+    table = Table(title="Histograma de Latência", border_style="bright_yellow")
+    table.add_column("Intervalo (ms)", style="cyan", justify="right")
+    table.add_column("Pedidos", style="bold white", justify="right")
+    table.add_column("Distribuição", style="green")
+
+    max_count = max((int(b["count"]) for b in hist), default=1)
+    for bucket in hist:
+        cnt = int(bucket["count"])
+        bar_len = int(round((cnt / max_count) * 28)) if max_count > 0 else 0
+        bar = "█" * bar_len
+        table.add_row(str(bucket["range_ms"]), f"{cnt:,}", bar)
+    return table
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -913,8 +1114,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         description="BasicDOS — Motor de testes de carga HTTP/HTTPS com pool keep-alive — Made by TrionixDev."
     )
     parser.add_argument("url", nargs="?", help="URL alvo (ex.: https://exemplo.local/health)")
+    parser.add_argument("--config", default=None, help="Carregar perfil de benchmark a partir de ficheiro JSON")
     parser.add_argument("-m", "--method", default="GET", help="Método HTTP (GET, POST, PUT, DELETE, HEAD)")
-    parser.add_argument("-c", "--concurrency", type=int, default=50, help="Concorrência máxima (padrão: 50)")
+    parser.add_argument(
+        "-c",
+        "--concurrency",
+        type=int,
+        default=50,
+        help=f"Concorrência máxima 1-{MAX_CONCURRENCY} (padrão: 50)",
+    )
     parser.add_argument("-n", "--requests", type=int, default=0, help="Número total de pedidos (0 = sem limite)")
     parser.add_argument("-t", "--timeout", type=float, default=5.0, help="Timeout por pedido em seg (padrão: 5.0)")
     parser.add_argument("-d", "--duration", type=float, default=0.0, help="Duração máxima em seg (0 = até Ctrl+C)")
@@ -933,6 +1141,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Limite de taxa de erro (0-100%%) para CI; sai com código 2 se exceder",
     )
+    parser.add_argument(
+        "--max-consecutive-errors",
+        type=int,
+        default=50,
+        help="Circuit breaker: parar após N falhas consecutivas de rede/timeout (0 = desativar, padrão: 50)",
+    )
     parser.add_argument("-H", "--header", action="append", default=[], help="Cabeçalho extra 'Chave:Valor' (repetível)")
     parser.add_argument("--bearer", default=None, help="Token Bearer para cabeçalho Authorization")
     parser.add_argument("--basic-auth", default=None, help="Credenciais Basic Auth no formato 'utilizador:password'")
@@ -943,6 +1157,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("-q", "--quiet", action="store_true", help="Modo silencioso sem painel interativo (ideal para CI)")
     parser.add_argument("-o", "--output", default=None, help="Guardar resumo em ficheiro JSON")
     parser.add_argument("--csv", default=None, help="Guardar/anexar resumo em ficheiro CSV")
+    parser.add_argument("--html", default=None, help="Guardar relatório visual autónomo em HTML")
     return parser
 
 
@@ -950,12 +1165,20 @@ def main() -> None:
     parser = build_arg_parser()
     args = parser.parse_args()
 
+    try:
+        if args.config:
+            args = load_config_overrides(args.config, args, parser)
+    except ValueError as exc:
+        console.print(f"\n[bold red]Erro de configuração: {exc}[/]")
+        sys.exit(1)
+
     if not args.quiet:
         clear_screen()
         print_banner()
 
     has_cli_flags = any(
         [
+            args.config is not None,
             args.url is not None,
             args.method != "GET",
             args.concurrency != 50,
@@ -967,6 +1190,7 @@ def main() -> None:
             args.max_rps != 0.0,
             args.respect_retry_after is True,
             args.max_error_rate is not None,
+            args.max_consecutive_errors != 50,
             bool(args.header),
             args.bearer is not None,
             args.basic_auth is not None,
@@ -977,6 +1201,7 @@ def main() -> None:
             args.quiet,
             args.output is not None,
             args.csv is not None,
+            args.html is not None,
         ]
     )
 
@@ -999,18 +1224,29 @@ def main() -> None:
     if args.quiet:
         print(json.dumps(result, ensure_ascii=False))
     else:
+        if result.get("circuit_breaker_tripped"):
+            console.print(
+                "\n[bold red]Aviso:[/] Circuit breaker ativado após falhas consecutivas de ligação/timeout."
+            )
         console.print("\n[bold yellow]Teste concluído — Made by TrionixDev.[/]\n")
         summary_table = Table(title="Resumo Final (BasicDOS — TrionixDev)", border_style="bright_yellow")
         summary_table.add_column("Métrica", style="bright_yellow")
         summary_table.add_column("Valor", style="bold white")
 
         for key, val in result.items():
+            if key == "latency_histogram":
+                continue
             if key == "status_codes" and isinstance(val, dict):
                 formatted = ", ".join(f"{k}: {v}" for k, v in val.items()) or "-"
                 summary_table.add_row(key, formatted)
             else:
                 summary_table.add_row(key, str(val))
         console.print(summary_table)
+
+        hist = result.get("latency_histogram")
+        if isinstance(hist, list) and hist:
+            console.print()
+            console.print(build_histogram_table(hist))
 
     if args.output:
         out_path = Path(args.output)
@@ -1023,6 +1259,12 @@ def main() -> None:
         export_csv(csv_path, result)
         if not args.quiet:
             console.print(f"[bold green]Relatório CSV guardado em:[/] {csv_path.resolve()}")
+
+    if getattr(args, "html", None):
+        html_path = Path(args.html)
+        export_html(html_path, result)
+        if not args.quiet:
+            console.print(f"[bold green]Relatório HTML guardado em:[/] {html_path.resolve()}")
 
     if args.max_error_rate is not None and result["total_requests"] > 0:
         non_ok = int(result["total_requests"]) - int(result["success_2xx"]) - int(result["redirect_3xx"])
