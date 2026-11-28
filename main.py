@@ -29,10 +29,15 @@ from rich.panel import Panel
 from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn
 from rich.table import Table
 
+try:
+    import resource
+except ImportError:  # Windows
+    resource = None  # type: ignore[assignment]
+
 console = Console()
 MAX_LATENCY_SAMPLES = 50_000
-LIVE_PERCENTILE_WINDOW = 4_096
-MAX_CONCURRENCY = 200
+LIVE_PERCENTILE_WINDOW = 2_048
+MAX_CONCURRENCY = 1000
 
 
 def clear_screen() -> None:
@@ -112,7 +117,9 @@ def interactive_wizard() -> argparse.Namespace:
             ("25", "Leve (25 workers)"),
             ("50", "Médio (50 workers)"),
             ("100", "Alto (100 workers)"),
-            ("200", "Intensivo (200 workers)"),
+            ("200", "Elevado (200 workers)"),
+            ("500", "Muito elevado (500 workers)"),
+            ("1000", "Máximo (1000 workers)"),
         ],
         default_idx=2,
     )
@@ -239,7 +246,6 @@ def interactive_wizard() -> argparse.Namespace:
         skip_preflight=False,
         respect_retry_after=False,
         max_error_rate=None,
-        max_consecutive_errors=50,
         header=headers,
         bearer=None,
         basic_auth=None,
@@ -328,33 +334,6 @@ def parse_retry_after(header_val: str | None, default_sec: float = 1.0) -> float
         return max(0.0, delta)
     except (TypeError, ValueError):
         return default_sec
-
-
-class CircuitBreaker:
-    """Interrompe automaticamente o teste após N falhas consecutivas de rede/timeout."""
-
-    __slots__ = ("threshold", "_consecutive", "tripped", "_lock")
-
-    def __init__(self, threshold: int) -> None:
-        self.threshold = threshold
-        self._consecutive = 0
-        self.tripped = False
-        self._lock = threading.Lock()
-
-    def record_success(self) -> None:
-        with self._lock:
-            self._consecutive = 0
-
-    def record_failure(self, stop_event: threading.Event) -> bool:
-        if self.threshold <= 0:
-            return False
-        with self._lock:
-            self._consecutive += 1
-            if self._consecutive >= self.threshold:
-                self.tripped = True
-                stop_event.set()
-                return True
-        return False
 
 
 class RequestBudget:
@@ -540,6 +519,8 @@ class Metrics:
                 else:
                     samples = list(self.latencies_ms)
 
+            hist_samples = list(self.latencies_ms) if not fast else None
+
         if samples is not None:
             samples.sort()
             last_idx = len(samples) - 1
@@ -550,11 +531,7 @@ class Metrics:
                 self._cached_pct_key = cache_key
                 self._cached_pct = (p50_ms, p95_ms, p99_ms)
 
-        histogram: list[dict[str, Any]] | None = None
-        if not fast:
-            with self._lock:
-                hist_samples = list(self.latencies_ms)
-            histogram = build_histogram_buckets(hist_samples, bins=8)
+        histogram = build_histogram_buckets(hist_samples, bins=8) if hist_samples is not None else None
 
         elapsed = max(time.perf_counter() - start_perf, 1e-6)
         rps = total / elapsed
@@ -860,6 +837,22 @@ def _http_version_str(resp: urllib3.BaseHTTPResponse) -> str:
     return "HTTP/1.1"
 
 
+def _check_fd_limit(concurrency: int) -> str | None:
+    if resource is None or not hasattr(resource, "RLIMIT_NOFILE"):
+        return None
+    try:
+        soft_limit, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+        needed = concurrency * 2 + 256
+        if soft_limit > 0 and soft_limit < needed:
+            return (
+                f"Limite de descritores baixo ({soft_limit} nofile) para {concurrency} workers. "
+                f"Aumenta com 'ulimit -n {max(4096, needed)}' se ocorrerem erros de socket."
+            )
+    except (OSError, ValueError):
+        return None
+    return None
+
+
 def preflight_check(
     pool: urllib3.PoolManager,
     method: str,
@@ -918,7 +911,6 @@ def worker_loop(
     rate_limiter: TokenBucketRateLimiter | None,
     budget: RequestBudget | None,
     backoff: BackoffController | None,
-    circuit_breaker: CircuitBreaker | None,
     start_delay: float,
     expect_status: int | None = None,
     expect_bytes: bytes | None = None,
@@ -941,7 +933,8 @@ def worker_loop(
             if not rate_limiter.acquire(stop_event):
                 break
 
-        if budget is not None and is_warmed():
+        warmed_now = is_warmed()
+        if budget is not None and warmed_now:
             if not budget.claim():
                 break
 
@@ -974,9 +967,6 @@ def worker_loop(
                 if expect_bytes not in captured:
                     assertion_ok = False
 
-            if circuit_breaker is not None:
-                circuit_breaker.record_success()
-
             if backoff is not None and resp.status in {429, 503}:
                 delay = parse_retry_after(resp.headers.get("Retry-After"), default_sec=1.0)
                 backoff.trigger(delay)
@@ -992,9 +982,12 @@ def worker_loop(
         except urllib3.exceptions.TimeoutError:
             if is_warmed():
                 metrics.record_timeout()
-                if circuit_breaker is not None:
-                    circuit_breaker.record_failure(stop_event)
-        except (urllib3.exceptions.NewConnectionError, urllib3.exceptions.SSLError, urllib3.exceptions.MaxRetryError) as exc:
+        except (
+            urllib3.exceptions.NewConnectionError,
+            urllib3.exceptions.SSLError,
+            urllib3.exceptions.MaxRetryError,
+            OSError,
+        ) as exc:
             if is_warmed():
                 if isinstance(exc, urllib3.exceptions.MaxRetryError) and isinstance(
                     exc.reason, urllib3.exceptions.TimeoutError
@@ -1002,13 +995,9 @@ def worker_loop(
                     metrics.record_timeout()
                 else:
                     metrics.record_conn_error()
-                if circuit_breaker is not None:
-                    circuit_breaker.record_failure(stop_event)
         except Exception as exc:
             if is_warmed():
                 metrics.record_other_error(str(exc))
-                if circuit_breaker is not None:
-                    circuit_breaker.record_failure(stop_event)
         finally:
             if resp is not None:
                 try:
@@ -1034,9 +1023,6 @@ def run_load_test(args: argparse.Namespace) -> dict[str, Any]:
     max_error_rate = getattr(args, "max_error_rate", None)
     if max_error_rate is not None and not (0.0 <= max_error_rate <= 100.0):
         raise ValueError("--max-error-rate deve estar entre 0 e 100.")
-    max_consecutive_errors = int(getattr(args, "max_consecutive_errors", 50))
-    if max_consecutive_errors < 0:
-        raise ValueError("--max-consecutive-errors não pode ser negativo.")
     connect_timeout_val = getattr(args, "connect_timeout", None)
     connect_timeout = float(connect_timeout_val) if connect_timeout_val is not None else args.timeout
     if connect_timeout <= 0:
@@ -1067,7 +1053,11 @@ def run_load_test(args: argparse.Namespace) -> dict[str, Any]:
     rate_limiter = TokenBucketRateLimiter(args.max_rps) if args.max_rps > 0 else None
     budget = RequestBudget(args.requests) if args.requests > 0 else None
     backoff = BackoffController() if respect_retry_after else None
-    circuit_breaker = CircuitBreaker(max_consecutive_errors) if max_consecutive_errors > 0 else None
+
+    if not quiet:
+        fd_warn = _check_fd_limit(concurrency)
+        if fd_warn:
+            console.print(f"[bold yellow]Aviso OS:[/] {fd_warn}")
 
     if args.insecure:
         urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -1080,7 +1070,7 @@ def run_load_test(args: argparse.Namespace) -> dict[str, Any]:
     pool = urllib3.PoolManager(
         num_pools=8,
         maxsize=concurrency,
-        block=False,
+        block=True,
         ssl_context=ssl_context,
     )
     req_timeout = urllib3.Timeout(connect=connect_timeout, read=args.timeout)
@@ -1118,12 +1108,9 @@ def run_load_test(args: argparse.Namespace) -> dict[str, Any]:
         BarColumn(pulse_style="red"),
         console=console,
     )
-    initial_desc = (
-        f"[bold yellow]A aquecer ligações ({args.warmup:.1f}s warmup)...[/]"
-        if args.warmup > 0
-        else f"[bold cyan]A executar carga {scheme} ({concurrency} workers)... (Ctrl+C para parar)[/]"
-    )
-    progress_task_id = progress.add_task(initial_desc, total=None)
+    warmup_desc = f"[bold yellow]A aquecer ligações ({args.warmup:.1f}s warmup)...[/]"
+    active_desc = f"[bold cyan]A executar carga {scheme} ({concurrency} workers)... (Ctrl+C para parar)[/]"
+    progress_task_id = progress.add_task(warmup_desc if args.warmup > 0 else active_desc, total=None)
 
     def lifecycle_timer() -> None:
         if args.warmup > 0:
@@ -1131,10 +1118,6 @@ def run_load_test(args: argparse.Namespace) -> dict[str, Any]:
                 return
             metrics.reset()
             warmup_done_event.set()
-            progress.update(
-                progress_task_id,
-                description=f"[bold cyan]A executar carga {scheme} ({concurrency} workers)... (Ctrl+C para parar)[/]",
-            )
         if args.duration and args.duration > 0:
             stop_event.wait(timeout=args.duration)
             stop_event.set()
@@ -1144,50 +1127,62 @@ def run_load_test(args: argparse.Namespace) -> dict[str, Any]:
         timer_thread = threading.Thread(target=lifecycle_timer, daemon=True)
         timer_thread.start()
 
+    executor: ThreadPoolExecutor | None = None
     try:
-        with ThreadPoolExecutor(max_workers=concurrency) as executor:
-            futures = [
-                executor.submit(
-                    worker_loop,
-                    pool,
-                    stop_event,
-                    warmup_done_event,
-                    metrics,
-                    method,
-                    url,
-                    headers,
-                    body_bytes,
-                    req_timeout,
-                    args.follow_redirects,
-                    rate_limiter,
-                    budget,
-                    backoff,
-                    circuit_breaker,
-                    (idx / concurrency) * ramp_up if ramp_up > 0 else 0.0,
-                    expect_status,
-                    expect_bytes,
-                )
-                for idx in range(concurrency)
-            ]
+        executor = ThreadPoolExecutor(max_workers=concurrency)
+        futures = [
+            executor.submit(
+                worker_loop,
+                pool,
+                stop_event,
+                warmup_done_event,
+                metrics,
+                method,
+                url,
+                headers,
+                body_bytes,
+                req_timeout,
+                args.follow_redirects,
+                rate_limiter,
+                budget,
+                backoff,
+                (idx / concurrency) * ramp_up if ramp_up > 0 else 0.0,
+                expect_status,
+                expect_bytes,
+            )
+            for idx in range(concurrency)
+        ]
 
-            if quiet:
+        if quiet:
+            while not stop_event.is_set() and not all(f.done() for f in futures):
+                stop_event.wait(timeout=0.05)
+        else:
+            updated_after_warmup = args.warmup == 0
+            with Live(build_ui(metrics.summary(fast=True), progress), console=console, refresh_per_second=6) as live:
                 while not stop_event.is_set() and not all(f.done() for f in futures):
-                    stop_event.wait(timeout=0.05)
-            else:
-                with Live(build_ui(metrics.summary(fast=True), progress), console=console, refresh_per_second=6) as live:
-                    while not stop_event.is_set() and not all(f.done() for f in futures):
-                        live.update(build_ui(metrics.summary(fast=True), progress))
-                        stop_event.wait(timeout=0.15)
-                    live.update(build_ui(metrics.summary(fast=False), progress))
+                    if not updated_after_warmup and warmup_done_event.is_set():
+                        progress.update(progress_task_id, description=active_desc)
+                        updated_after_warmup = True
+                    live.update(build_ui(metrics.summary(fast=True), progress))
+                    stop_event.wait(timeout=0.15)
+                if not updated_after_warmup and warmup_done_event.is_set():
+                    progress.update(progress_task_id, description=active_desc)
+                live.update(build_ui(metrics.summary(fast=False), progress))
 
-            stop_event.set()
-            for fut in futures:
-                fut.result()
+        stop_event.set()
     except KeyboardInterrupt:
         stop_event.set()
     finally:
         stop_event.set()
-        pool.clear()
+        if executor is not None:
+            try:
+                executor.shutdown(wait=False, cancel_futures=True)
+            except TypeError:
+                executor.shutdown(wait=False)
+        try:
+            pool.clear()
+        except Exception:
+            pass
         if timer_thread is not None:
             timer_thread.join(timeout=1.0)
         try:
@@ -1203,7 +1198,6 @@ def run_load_test(args: argparse.Namespace) -> dict[str, Any]:
     final_data["warmup_sec"] = args.warmup
     final_data["ramp_up_sec"] = ramp_up
     final_data["respect_retry_after"] = respect_retry_after
-    final_data["circuit_breaker_tripped"] = bool(circuit_breaker and circuit_breaker.tripped)
     final_data["author"] = "TrionixDev"
     final_data["timestamp_utc"] = datetime.now(timezone.utc).isoformat()
     return final_data
@@ -1261,12 +1255,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Limite de taxa de erro (0-100%%) para CI; sai com código 2 se exceder",
     )
-    parser.add_argument(
-        "--max-consecutive-errors",
-        type=int,
-        default=50,
-        help="Circuit breaker: parar após N falhas consecutivas de rede/timeout (0 = desativar, padrão: 50)",
-    )
     parser.add_argument("-H", "--header", action="append", default=[], help="Cabeçalho extra 'Chave:Valor' (repetível)")
     parser.add_argument("--bearer", default=None, help="Token Bearer para cabeçalho Authorization")
     parser.add_argument("--basic-auth", default=None, help="Credenciais Basic Auth no formato 'utilizador:password'")
@@ -1315,7 +1303,6 @@ def main() -> None:
             args.skip_preflight,
             args.respect_retry_after is True,
             args.max_error_rate is not None,
-            args.max_consecutive_errors != 50,
             bool(args.header),
             args.bearer is not None,
             args.basic_auth is not None,
@@ -1349,10 +1336,6 @@ def main() -> None:
     if args.quiet:
         print(json.dumps(result, ensure_ascii=False))
     else:
-        if result.get("circuit_breaker_tripped"):
-            console.print(
-                "\n[bold red]Aviso:[/] Circuit breaker ativado após falhas consecutivas de ligação/timeout."
-            )
         console.print("\n[bold yellow]Teste concluído — Made by TrionixDev.[/]\n")
         summary_table = Table(title="Resumo Final (BasicDOS — TrionixDev)", border_style="bright_yellow")
         summary_table.add_column("Métrica", style="bright_yellow")
