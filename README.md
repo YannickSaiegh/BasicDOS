@@ -85,8 +85,11 @@ python main.py https://api.meu-servidor.local/events \
 | `-t`, `--timeout` | Timeout por pedido em segundos | `5.0` |
 | `-d`, `--duration` | Duração máxima em segundos (`0` = até `Ctrl+C`) | `0.0` |
 | `--warmup` | Duração de aquecimento em segundos antes de medir | `0.0` |
+| `--ramp-up` | Arranque gradual dos workers em segundos | `0.0` |
 | `--max-rps` | Limite global aproximado de RPS (`0` = sem limite) | `0.0` |
 | `--http2` / `--no-http2` | Ativar ou desativar HTTP/2 sobre HTTPS | `--http2` |
+| `--respect-retry-after` | Pausar automaticamente em respostas `429/503` com `Retry-After` | `True` |
+| `--max-error-rate` | Limite de taxa de erro (`0-100%`) para CI (código de saída `2`) | `None` |
 | `-H`, `--header` | Cabeçalho extra no formato `Chave:Valor` (repetível) | `[]` |
 | `--bearer` | Token Bearer para cabeçalho `Authorization` | `None` |
 | `--basic-auth` | Credenciais Basic Auth (`utilizador:password`) | `None` |

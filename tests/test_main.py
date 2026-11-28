@@ -134,6 +134,19 @@ def test_metrics_fast_percentiles_and_cached_summary() -> None:
     assert s_full["avg_ms"] == 50.5
 
 
+def test_parse_retry_after_and_backoff() -> None:
+    assert main.parse_retry_after("2.5") == 2.5
+    assert main.parse_retry_after(None, default_sec=1.5) == 1.5
+    assert main.parse_retry_after("invalid", default_sec=3.0) == 3.0
+
+    async def run() -> None:
+        ctrl = main.BackoffController()
+        ctrl.trigger(0.02)
+        await ctrl.wait_if_needed(asyncio.Event())
+
+    asyncio.run(run())
+
+
 def test_build_arg_parser_flags() -> None:
     parser = main.build_arg_parser()
     args = parser.parse_args(
@@ -145,6 +158,11 @@ def test_build_arg_parser_flags() -> None:
             "50",
             "--warmup",
             "2.5",
+            "--ramp-up",
+            "5",
+            "--no-respect-retry-after",
+            "--max-error-rate",
+            "5.0",
             "--bearer",
             "abc",
             "--no-http2",
@@ -157,6 +175,9 @@ def test_build_arg_parser_flags() -> None:
     assert args.method == "POST"
     assert args.concurrency == 50
     assert args.warmup == 2.5
+    assert args.ramp_up == 5.0
+    assert args.respect_retry_after is False
+    assert args.max_error_rate == 5.0
     assert args.bearer == "abc"
     assert args.http2 is False
     assert args.quiet is True

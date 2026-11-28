@@ -12,6 +12,7 @@ import time
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -232,8 +233,11 @@ def interactive_wizard() -> argparse.Namespace:
         timeout=float(timeout_str),
         duration=float(duration_str),
         warmup=float(warmup_str),
+        ramp_up=0.0,
         max_rps=float(max_rps_str),
         http2=(http2_str == "true"),
+        respect_retry_after=True,
+        max_error_rate=None,
         header=headers,
         bearer=None,
         basic_auth=None,
@@ -275,6 +279,52 @@ class TokenBucketRateLimiter:
                 await asyncio.wait_for(stop_event.wait(), timeout=min(wait_time, 0.25))
             except asyncio.TimeoutError:
                 continue
+
+
+class BackoffController:
+    """Coordena pausas respeitosas quando o servidor envia HTTP 429/503 com Retry-After."""
+
+    __slots__ = ("_until",)
+
+    def __init__(self) -> None:
+        self._until = 0.0
+
+    def trigger(self, delay_sec: float) -> None:
+        clamped = min(max(delay_sec, 0.0), 60.0)
+        target = time.perf_counter() + clamped
+        if target > self._until:
+            self._until = target
+
+    async def wait_if_needed(self, stop_event: asyncio.Event) -> None:
+        while not stop_event.is_set():
+            remaining = self._until - time.perf_counter()
+            if remaining <= 0.0:
+                return
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=min(remaining, 0.25))
+            except asyncio.TimeoutError:
+                continue
+
+
+def parse_retry_after(header_val: str | None, default_sec: float = 1.0) -> float:
+    """Interpreta o cabeçalho Retry-After (segundos ou data HTTP RFC 7231)."""
+    if not header_val:
+        return default_sec
+    raw = header_val.strip()
+    if not raw:
+        return default_sec
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        pass
+    try:
+        dt = parsedate_to_datetime(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        delta = (dt - datetime.now(timezone.utc)).total_seconds()
+        return max(0.0, delta)
+    except (TypeError, ValueError):
+        return default_sec
 
 
 class RequestBudget:
@@ -592,12 +642,26 @@ async def worker_task(
     body: bytes | None,
     rate_limiter: TokenBucketRateLimiter | None,
     budget: RequestBudget | None,
+    backoff: BackoffController | None = None,
+    start_delay: float = 0.0,
 ) -> None:
     perf_counter = time.perf_counter
     is_stopped = stop_event.is_set
     is_warmed = warmup_done_event.is_set
 
+    if start_delay > 0.0:
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=start_delay)
+            return
+        except asyncio.TimeoutError:
+            pass
+
     while not is_stopped():
+        if backoff is not None:
+            await backoff.wait_if_needed(stop_event)
+            if is_stopped():
+                break
+
         if rate_limiter is not None:
             await rate_limiter.acquire(stop_event)
             if is_stopped():
@@ -614,6 +678,9 @@ async def worker_task(
                 async for chunk in resp.aiter_raw():
                     num_bytes += len(chunk)
                 elapsed_ms = (perf_counter() - t0) * 1000.0
+                if backoff is not None and resp.status_code in {429, 503}:
+                    delay = parse_retry_after(resp.headers.get("Retry-After"), default_sec=1.0)
+                    backoff.trigger(delay)
                 if is_warmed():
                     metrics.record_response(
                         resp.status_code,
@@ -646,6 +713,12 @@ async def run_load_test(args: argparse.Namespace) -> dict[str, Any]:
         raise ValueError("--requests (-n) não pode ser negativo.")
     if args.warmup < 0:
         raise ValueError("--warmup não pode ser negativo.")
+    ramp_up = float(getattr(args, "ramp_up", 0.0))
+    if ramp_up < 0:
+        raise ValueError("--ramp-up não pode ser negativo.")
+    max_error_rate = getattr(args, "max_error_rate", None)
+    if max_error_rate is not None and not (0.0 <= max_error_rate <= 100.0):
+        raise ValueError("--max-error-rate deve estar entre 0 e 100.")
 
     url = normalize_url(args.url)
     headers = apply_auth_headers(
@@ -658,8 +731,10 @@ async def run_load_test(args: argparse.Namespace) -> dict[str, Any]:
     method = args.method.upper()
     concurrency = args.concurrency
     quiet = bool(getattr(args, "quiet", False))
+    respect_retry_after = bool(getattr(args, "respect_retry_after", True))
     rate_limiter = TokenBucketRateLimiter(args.max_rps) if args.max_rps > 0 else None
     budget = RequestBudget(args.requests) if args.requests > 0 else None
+    backoff = BackoffController() if respect_retry_after else None
 
     use_http2 = bool(args.http2 and HAS_H2)
     if args.http2 and not HAS_H2 and not quiet:
@@ -719,9 +794,11 @@ async def run_load_test(args: argparse.Namespace) -> dict[str, Any]:
                     body_bytes,
                     rate_limiter,
                     budget,
+                    backoff=backoff,
+                    start_delay=(idx / concurrency) * ramp_up if ramp_up > 0 else 0.0,
                 )
             )
-            for _ in range(concurrency)
+            for idx in range(concurrency)
         ]
 
         workers_done_task = asyncio.gather(*tasks, return_exceptions=True)
@@ -766,7 +843,9 @@ async def run_load_test(args: argparse.Namespace) -> dict[str, Any]:
     final_data["method"] = method
     final_data["concurrency"] = concurrency
     final_data["warmup_sec"] = args.warmup
+    final_data["ramp_up_sec"] = ramp_up
     final_data["http2_enabled"] = use_http2
+    final_data["respect_retry_after"] = respect_retry_after
     final_data["author"] = "TrionixDev"
     final_data["timestamp_utc"] = datetime.now(timezone.utc).isoformat()
     return final_data
@@ -783,12 +862,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("-t", "--timeout", type=float, default=5.0, help="Timeout por pedido em seg (padrão: 5.0)")
     parser.add_argument("-d", "--duration", type=float, default=0.0, help="Duração máxima em seg (0 = até Ctrl+C)")
     parser.add_argument("--warmup", type=float, default=0.0, help="Duração de aquecimento em seg antes de medir (padrão: 0)")
+    parser.add_argument("--ramp-up", type=float, default=0.0, help="Arranque gradual dos workers em seg (padrão: 0)")
     parser.add_argument("--max-rps", type=float, default=0.0, help="Limite global aproximado de RPS (0 = sem limite)")
     parser.add_argument(
         "--http2",
         action=argparse.BooleanOptionalAction,
         default=True,
         help="Ativar/desativar HTTP/2 sobre HTTPS (padrão: ativado)",
+    )
+    parser.add_argument(
+        "--respect-retry-after",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Respeitar HTTP 429/503 e cabeçalho Retry-After com backoff (padrão: ativado)",
+    )
+    parser.add_argument(
+        "--max-error-rate",
+        type=float,
+        default=None,
+        help="Limite de taxa de erro (0-100%%) para CI; sai com código 2 se exceder",
     )
     parser.add_argument("-H", "--header", action="append", default=[], help="Cabeçalho extra 'Chave:Valor' (repetível)")
     parser.add_argument("--bearer", default=None, help="Token Bearer para cabeçalho Authorization")
@@ -820,8 +912,11 @@ def main() -> None:
             args.timeout != 5.0,
             args.duration != 0.0,
             args.warmup != 0.0,
+            args.ramp_up != 0.0,
             args.max_rps != 0.0,
             args.http2 is False,
+            args.respect_retry_after is False,
+            args.max_error_rate is not None,
             bool(args.header),
             args.bearer is not None,
             args.basic_auth is not None,
@@ -878,6 +973,16 @@ def main() -> None:
         export_csv(csv_path, result)
         if not args.quiet:
             console.print(f"[bold green]Relatório CSV guardado em:[/] {csv_path.resolve()}")
+
+    if args.max_error_rate is not None and result["total_requests"] > 0:
+        non_ok = int(result["total_requests"]) - int(result["success_2xx"]) - int(result["redirect_3xx"])
+        error_rate_pct = (non_ok / int(result["total_requests"])) * 100.0
+        if error_rate_pct > args.max_error_rate:
+            if not args.quiet:
+                console.print(
+                    f"\n[bold red]SLO falhou:[/] taxa de erro {error_rate_pct:.2f}% > limite {args.max_error_rate:.2f}%"
+                )
+            sys.exit(2)
 
 
 if __name__ == "__main__":
