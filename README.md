@@ -94,7 +94,6 @@ python main.py https://api.meu-servidor.local/events \
 | `--skip-preflight` | Ignorar sonda inicial de diagnóstico pre-flight | `False` |
 | `--respect-retry-after` | Pausar automaticamente em respostas `429/503` com `Retry-After` | `False` |
 | `--max-error-rate` | Limite de taxa de erro (`0-100%`) para CI (código de saída `2`) | `None` |
-| `--max-consecutive-errors` | Circuit breaker após N falhas seguidas (`0` = desativar) | `50` |
 | `-H`, `--header` | Cabeçalho extra no formato `Chave:Valor` (repetível) | `[]` |
 | `--bearer` | Token Bearer para cabeçalho `Authorization` | `None` |
 | `--basic-auth` | Credenciais Basic Auth (`utilizador:password`) | `None` |
@@ -106,6 +105,7 @@ python main.py https://api.meu-servidor.local/events \
 | `-o`, `--output` | Guardar resumo final em ficheiro JSON | `None` |
 | `--csv` | Guardar/anexar resumo final em ficheiro CSV | `None` |
 | `--html` | Guardar relatório visual autónomo em HTML | `None` |
+| `--markdown` | Guardar relatório em formato Markdown (`.md`) | `None` |
 
 ---
 

@@ -140,17 +140,19 @@ def test_parse_retry_after_and_backoff() -> None:
     ctrl.wait_if_needed(threading.Event())
 
 
-def test_circuit_breaker_trips_and_resets() -> None:
-    stop = threading.Event()
-    cb = main.CircuitBreaker(threshold=3)
-    assert cb.record_failure(stop) is False
-    assert cb.record_failure(stop) is False
-    cb.record_success()
-    assert cb.record_failure(stop) is False
-    assert cb.record_failure(stop) is False
-    assert cb.record_failure(stop) is True
-    assert cb.tripped is True
-    assert stop.is_set() is True
+def test_ttfb_and_markdown_export(tmp_path: Path) -> None:
+    m = main.Metrics()
+    m.record_response(200, 40.0, 128, "HTTP/1.1", ttfb_ms=12.0)
+    m.record_response(200, 60.0, 128, "HTTP/1.1", ttfb_ms=18.0)
+    summary = m.summary(fast=False)
+    assert summary["ttfb_avg_ms"] == 15.0
+    assert summary["avg_ms"] == 50.0
+
+    md_path = tmp_path / "report.md"
+    main.export_markdown(md_path, {**summary, "target": "https://example.com", "method": "GET", "concurrency": 10})
+    md_text = md_path.read_text(encoding="utf-8")
+    assert "# Relatório de Benchmark HTTP/HTTPS" in md_text
+    assert "| TTFB Médio | `15.0 ms` |" in md_text
 
 
 def test_histogram_stdev_config_and_html_export(tmp_path: Path) -> None:
@@ -227,6 +229,8 @@ def test_build_arg_parser_flags() -> None:
             "--quiet",
             "--csv",
             "out.csv",
+            "--markdown",
+            "out.md",
         ]
     )
     assert args.url == "https://example.com"
@@ -244,3 +248,4 @@ def test_build_arg_parser_flags() -> None:
     assert args.bearer == "abc"
     assert args.quiet is True
     assert args.csv == "out.csv"
+    assert args.markdown == "out.md"

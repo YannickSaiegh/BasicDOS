@@ -7,6 +7,7 @@ venv/
 load_report.json
 load_report.csv
 load_report.html
+load_report.md
 *.log
 .vscode/
 .idea/

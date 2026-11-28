@@ -223,7 +223,8 @@ def interactive_wizard() -> argparse.Namespace:
             ("json", "Guardar em load_report.json"),
             ("csv", "Guardar em load_report.csv"),
             ("html", "Guardar em load_report.html"),
-            ("all", "Guardar em JSON, CSV e HTML"),
+            ("md", "Guardar em load_report.md"),
+            ("all", "Guardar em JSON, CSV, HTML e Markdown"),
         ],
         default_idx=1,
     )
@@ -257,6 +258,7 @@ def interactive_wizard() -> argparse.Namespace:
         output="load_report.json" if output_choice in {"json", "all"} else None,
         csv="load_report.csv" if output_choice in {"csv", "all"} else None,
         html="load_report.html" if output_choice in {"html", "all"} else None,
+        markdown="load_report.md" if output_choice in {"md", "all"} else None,
     )
 
 
@@ -370,6 +372,7 @@ class Metrics:
     min_latency_ms: float | None = None
     max_latency_ms: float | None = None
     _latency_sum_ms: float = 0.0
+    _ttfb_sum_ms: float = 0.0
     _latency_count: int = 0
     _apdex_satisfied: int = 0
     _apdex_tolerating: int = 0
@@ -400,6 +403,7 @@ class Metrics:
             self.min_latency_ms = None
             self.max_latency_ms = None
             self._latency_sum_ms = 0.0
+            self._ttfb_sum_ms = 0.0
             self._latency_count = 0
             self._apdex_satisfied = 0
             self._apdex_tolerating = 0
@@ -419,10 +423,12 @@ class Metrics:
         num_bytes: int,
         http_version: str,
         assertion_ok: bool = True,
+        ttfb_ms: float | None = None,
     ) -> None:
         with self._lock:
             self.total_requests += 1
             self._latency_sum_ms += elapsed_ms
+            self._ttfb_sum_ms += elapsed_ms if ttfb_ms is None else ttfb_ms
             self._latency_count += 1
             delta = elapsed_ms - self._welford_mean
             self._welford_mean += delta / self._latency_count
@@ -496,6 +502,7 @@ class Metrics:
             min_ms = self.min_latency_ms if self.min_latency_ms is not None else 0.0
             max_ms = self.max_latency_ms if self.max_latency_ms is not None else 0.0
             lat_sum = self._latency_sum_ms
+            ttfb_sum = self._ttfb_sum_ms
             lat_cnt = self._latency_count
             apdex_sat = self._apdex_satisfied
             apdex_tol = self._apdex_tolerating
@@ -539,6 +546,7 @@ class Metrics:
         mb_per_sec = mb_received / elapsed
         success_rate = (s2 / total * 100.0) if total else 0.0
         avg_ms = (lat_sum / lat_cnt) if lat_cnt else 0.0
+        ttfb_avg_ms = (ttfb_sum / lat_cnt) if lat_cnt else 0.0
         stdev_ms = math.sqrt(welford_m2 / lat_cnt) if lat_cnt >= 2 else 0.0
         apdex_score = ((apdex_sat + 0.5 * apdex_tol) / total) if total else 0.0
 
@@ -559,6 +567,7 @@ class Metrics:
             "throughput_mb_s": round(mb_per_sec, 2),
             "success_rate_pct": round(success_rate, 2),
             "apdex_score": round(apdex_score, 3),
+            "ttfb_avg_ms": round(ttfb_avg_ms, 2),
             "min_ms": round(min_ms, 2),
             "avg_ms": round(avg_ms, 2),
             "stdev_ms": round(stdev_ms, 2),
@@ -725,6 +734,7 @@ def export_html(path: Path, result: dict[str, Any]) -> None:
     <div class="card"><div class="label">RPS Médio</div><div class="val">{result.get("rps", 0)}</div></div>
     <div class="card"><div class="label">Taxa 2xx</div><div class="val">{result.get("success_rate_pct", 0)}%</div></div>
     <div class="card"><div class="label">Apdex</div><div class="val">{result.get("apdex_score", 0)}</div></div>
+    <div class="card"><div class="label">TTFB Médio</div><div class="val">{result.get("ttfb_avg_ms", 0)} ms</div></div>
     <div class="card"><div class="label">Latência Média</div><div class="val">{result.get("avg_ms", 0)} ms</div></div>
     <div class="card"><div class="label">Desvio Padrão</div><div class="val">{result.get("stdev_ms", 0)} ms</div></div>
     <div class="card"><div class="label">p50 / p95 / p99</div><div class="val">{result.get("p50_ms", 0)} / {result.get("p95_ms", 0)} / {result.get("p99_ms", 0)} ms</div></div>
@@ -738,6 +748,49 @@ def export_html(path: Path, result: dict[str, Any]) -> None:
 </html>
 """
     path.write_text(doc, encoding="utf-8")
+
+
+def export_markdown(path: Path, result: dict[str, Any]) -> None:
+    """Gera um relatório em GitHub-Flavored Markdown pronto para PRs/Issues."""
+    lines = [
+        "# Relatório de Benchmark HTTP/HTTPS",
+        "",
+        f"- **Alvo:** `{result.get('method', 'GET')} {result.get('target', '-')}`",
+        f"- **Concorrência:** `{result.get('concurrency', '-')}` workers",
+        f"- **Timestamp (UTC):** `{result.get('timestamp_utc', '-')}`",
+        "",
+        "## Métricas Principais",
+        "",
+        "| Métrica | Valor |",
+        "| :--- | :--- |",
+        f"| Total de Pedidos | `{int(result.get('total_requests', 0)):,}` |",
+        f"| RPS Médio | `{result.get('rps', 0)}` |",
+        f"| Taxa de Sucesso (2xx) | `{result.get('success_rate_pct', 0)}%` |",
+        f"| Índice Apdex | `{result.get('apdex_score', 0)}` |",
+        f"| TTFB Médio | `{result.get('ttfb_avg_ms', 0)} ms` |",
+        f"| Latência (Min / Méd / Máx) | `{result.get('min_ms', 0)} / {result.get('avg_ms', 0)} / {result.get('max_ms', 0)} ms` |",
+        f"| Desvio Padrão (`stdev`) | `{result.get('stdev_ms', 0)} ms` |",
+        f"| Percentis (`p50 / p95 / p99`) | `{result.get('p50_ms', 0)} / {result.get('p95_ms', 0)} / {result.get('p99_ms', 0)} ms` |",
+        f"| Dados Transferidos | `{result.get('data_mb', 0)} MB` (`{result.get('throughput_mb_s', 0)} MB/s`) |",
+    ]
+    status_codes = result.get("status_codes", {})
+    if isinstance(status_codes, dict) and status_codes:
+        lines.extend(["", "## Códigos HTTP", "", "| Código | Contagem |", "| :--- | :--- |"])
+        for code, count in status_codes.items():
+            lines.append(f"| `{code}` | `{int(count):,}` |")
+
+    hist = result.get("latency_histogram", [])
+    if isinstance(hist, list) and hist:
+        max_cnt = max((int(b["count"]) for b in hist), default=1)
+        lines.extend(["", "## Distribuição de Latência", "", "```text"])
+        for b in hist:
+            cnt = int(b["count"])
+            bar = "█" * (int(round((cnt / max_cnt) * 24)) if max_cnt > 0 else 0)
+            lines.append(f"{str(b['range_ms']):>15} ms | {cnt:>8,} | {bar}")
+        lines.append("```")
+
+    lines.extend(["", "---", "*Made by TrionixDev*", ""])
+    path.write_text("\n".join(lines), encoding="utf-8")
 
 
 def load_config_overrides(
@@ -951,6 +1004,7 @@ def worker_loop(
                 preload_content=False,
                 decode_content=False,
             )
+            ttfb_ms = (perf_counter() - t0) * 1000.0
             num_bytes = 0
             captured = bytearray() if expect_bytes is not None else None
             decode_flag = expect_bytes is not None
@@ -971,16 +1025,17 @@ def worker_loop(
                 delay = parse_retry_after(resp.headers.get("Retry-After"), default_sec=1.0)
                 backoff.trigger(delay)
 
-            if is_warmed():
+            if warmed_now:
                 metrics.record_response(
                     resp.status,
                     elapsed_ms,
                     num_bytes,
                     _http_version_str(resp),
                     assertion_ok=assertion_ok,
+                    ttfb_ms=ttfb_ms,
                 )
         except urllib3.exceptions.TimeoutError:
-            if is_warmed():
+            if warmed_now:
                 metrics.record_timeout()
         except (
             urllib3.exceptions.NewConnectionError,
@@ -988,7 +1043,7 @@ def worker_loop(
             urllib3.exceptions.MaxRetryError,
             OSError,
         ) as exc:
-            if is_warmed():
+            if warmed_now:
                 if isinstance(exc, urllib3.exceptions.MaxRetryError) and isinstance(
                     exc.reason, urllib3.exceptions.TimeoutError
                 ):
@@ -996,7 +1051,7 @@ def worker_loop(
                 else:
                     metrics.record_conn_error()
         except Exception as exc:
-            if is_warmed():
+            if warmed_now:
                 metrics.record_other_error(str(exc))
         finally:
             if resp is not None:
@@ -1266,6 +1321,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("-o", "--output", default=None, help="Guardar resumo em ficheiro JSON")
     parser.add_argument("--csv", default=None, help="Guardar/anexar resumo em ficheiro CSV")
     parser.add_argument("--html", default=None, help="Guardar relatório visual autónomo em HTML")
+    parser.add_argument("--markdown", default=None, help="Guardar relatório em formato Markdown (.md)")
     return parser
 
 
@@ -1314,6 +1370,7 @@ def main() -> None:
             args.output is not None,
             args.csv is not None,
             args.html is not None,
+            args.markdown is not None,
         ]
     )
 
@@ -1373,6 +1430,12 @@ def main() -> None:
         export_html(html_path, result)
         if not args.quiet:
             console.print(f"[bold green]Relatório HTML guardado em:[/] {html_path.resolve()}")
+
+    if getattr(args, "markdown", None):
+        md_path = Path(args.markdown)
+        export_markdown(md_path, result)
+        if not args.quiet:
+            console.print(f"[bold green]Relatório Markdown guardado em:[/] {md_path.resolve()}")
 
     if args.max_error_rate is not None and result["total_requests"] > 0:
         non_ok = int(result["total_requests"]) - int(result["success_2xx"]) - int(result["redirect_3xx"])
