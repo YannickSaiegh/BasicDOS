@@ -185,6 +185,18 @@ def test_concurrency_upper_bound_validation() -> None:
         main.run_load_test(bad_args)
 
 
+def test_apdex_and_assertion_failures() -> None:
+    m = main.Metrics(apdex_t_ms=100.0)
+    m.record_response(200, 50.0, 20, "HTTP/1.1", assertion_ok=True)    # satisfied (1.0)
+    m.record_response(200, 250.0, 20, "HTTP/1.1", assertion_ok=True)   # tolerating (0.5)
+    m.record_response(200, 600.0, 20, "HTTP/1.1", assertion_ok=True)   # frustrated (0.0)
+    m.record_response(200, 40.0, 20, "HTTP/1.1", assertion_ok=False)   # assertion failed (0.0)
+
+    s = m.summary()
+    assert s["assertion_failures"] == 1
+    assert s["apdex_score"] == round((1 + 0.5) / 4, 3)
+
+
 def test_build_arg_parser_flags() -> None:
     parser = main.build_arg_parser()
     args = parser.parse_args(
@@ -194,6 +206,15 @@ def test_build_arg_parser_flags() -> None:
             "POST",
             "-c",
             "50",
+            "--connect-timeout",
+            "2.0",
+            "--apdex-t",
+            "150",
+            "--expect-status",
+            "201",
+            "--expect-text",
+            "created",
+            "--skip-preflight",
             "--warmup",
             "2.5",
             "--ramp-up",
@@ -211,6 +232,11 @@ def test_build_arg_parser_flags() -> None:
     assert args.url == "https://example.com"
     assert args.method == "POST"
     assert args.concurrency == 50
+    assert args.connect_timeout == 2.0
+    assert args.apdex_t == 150.0
+    assert args.expect_status == 201
+    assert args.expect_text == "created"
+    assert args.skip_preflight is True
     assert args.warmup == 2.5
     assert args.ramp_up == 5.0
     assert args.respect_retry_after is True

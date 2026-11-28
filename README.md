@@ -82,11 +82,16 @@ python main.py https://api.meu-servidor.local/events \
 | `-m`, `--method` | Método HTTP (`GET`, `POST`, `PUT`, `DELETE`, `HEAD`) | `GET` |
 | `-c`, `--concurrency` | Workers simultâneos no pool keep-alive (`1`–`200`) | `50` |
 | `-n`, `--requests` | Número total exato de pedidos (`0` = sem limite fixo) | `0` |
-| `-t`, `--timeout` | Timeout de ligação/leitura por pedido em segundos | `5.0` |
+| `-t`, `--timeout` | Timeout de leitura por pedido em segundos | `5.0` |
+| `--connect-timeout` | Timeout de ligação TCP/TLS em segundos | `= -t` |
 | `-d`, `--duration` | Duração máxima em segundos (`0` = até `Ctrl+C`) | `0.0` |
 | `--warmup` | Duração de aquecimento em segundos antes de medir | `0.0` |
 | `--ramp-up` | Arranque gradual dos workers em segundos | `0.0` |
 | `--max-rps` | Limite global aproximado de RPS (`0` = sem limite) | `0.0` |
+| `--apdex-t` | Limiar `T` (ms) para cálculo do índice Apdex | `200.0` |
+| `--expect-status` | Código HTTP esperado para validação funcional | `None` |
+| `--expect-text` | Substring obrigatória esperada no corpo da resposta | `None` |
+| `--skip-preflight` | Ignorar sonda inicial de diagnóstico pre-flight | `False` |
 | `--respect-retry-after` | Pausar automaticamente em respostas `429/503` com `Retry-After` | `False` |
 | `--max-error-rate` | Limite de taxa de erro (`0-100%`) para CI (código de saída `2`) | `None` |
 | `--max-consecutive-errors` | Circuit breaker após N falhas seguidas (`0` = desativar) | `50` |

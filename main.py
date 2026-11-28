@@ -228,10 +228,15 @@ def interactive_wizard() -> argparse.Namespace:
         concurrency=int(concurrency_str),
         requests=int(requests_str),
         timeout=float(timeout_str),
+        connect_timeout=None,
         duration=float(duration_str),
         warmup=float(warmup_str),
         ramp_up=0.0,
         max_rps=float(max_rps_str),
+        apdex_t=200.0,
+        expect_status=None,
+        expect_text=None,
+        skip_preflight=False,
         respect_retry_after=False,
         max_error_rate=None,
         max_consecutive_errors=50,
@@ -371,6 +376,7 @@ class RequestBudget:
 
 @dataclass(slots=True)
 class Metrics:
+    apdex_t_ms: float = 200.0
     total_requests: int = 0
     success_2xx: int = 0
     redirect_3xx: int = 0
@@ -379,12 +385,15 @@ class Metrics:
     timeouts: int = 0
     conn_errors: int = 0
     other_errors: int = 0
+    assertion_failures: int = 0
     bytes_received: int = 0
     status_codes: dict[int, int] = field(default_factory=dict)
     min_latency_ms: float | None = None
     max_latency_ms: float | None = None
     _latency_sum_ms: float = 0.0
     _latency_count: int = 0
+    _apdex_satisfied: int = 0
+    _apdex_tolerating: int = 0
     _welford_mean: float = 0.0
     _welford_m2: float = 0.0
     _cached_pct_key: tuple[int, bool] = (-1, False)
@@ -406,12 +415,15 @@ class Metrics:
             self.timeouts = 0
             self.conn_errors = 0
             self.other_errors = 0
+            self.assertion_failures = 0
             self.bytes_received = 0
             self.status_codes.clear()
             self.min_latency_ms = None
             self.max_latency_ms = None
             self._latency_sum_ms = 0.0
             self._latency_count = 0
+            self._apdex_satisfied = 0
+            self._apdex_tolerating = 0
             self._welford_mean = 0.0
             self._welford_m2 = 0.0
             self._cached_pct_key = (-1, False)
@@ -421,7 +433,14 @@ class Metrics:
             self.last_event_code = "init"
             self.last_event_detail = "Medição iniciada"
 
-    def record_response(self, status_code: int, elapsed_ms: float, num_bytes: int, http_version: str) -> None:
+    def record_response(
+        self,
+        status_code: int,
+        elapsed_ms: float,
+        num_bytes: int,
+        http_version: str,
+        assertion_ok: bool = True,
+    ) -> None:
         with self._lock:
             self.total_requests += 1
             self._latency_sum_ms += elapsed_ms
@@ -432,6 +451,14 @@ class Metrics:
             self.latencies_ms.append(elapsed_ms)
             self.bytes_received += num_bytes
             self.status_codes[status_code] = self.status_codes.get(status_code, 0) + 1
+
+            if not assertion_ok:
+                self.assertion_failures += 1
+            elif status_code < 500:
+                if elapsed_ms <= self.apdex_t_ms:
+                    self._apdex_satisfied += 1
+                elif elapsed_ms <= self.apdex_t_ms * 4.0:
+                    self._apdex_tolerating += 1
 
             if self.min_latency_ms is None or elapsed_ms < self.min_latency_ms:
                 self.min_latency_ms = elapsed_ms
@@ -484,12 +511,15 @@ class Metrics:
             timeouts = self.timeouts
             conn_err = self.conn_errors
             other_err = self.other_errors
+            assert_err = self.assertion_failures
             bytes_rx = self.bytes_received
             status_snapshot = dict(sorted(self.status_codes.items()))
             min_ms = self.min_latency_ms if self.min_latency_ms is not None else 0.0
             max_ms = self.max_latency_ms if self.max_latency_ms is not None else 0.0
             lat_sum = self._latency_sum_ms
             lat_cnt = self._latency_count
+            apdex_sat = self._apdex_satisfied
+            apdex_tol = self._apdex_tolerating
             welford_m2 = self._welford_m2
             start_perf = self.start_perf
             http_ver = self.last_http_version
@@ -533,6 +563,7 @@ class Metrics:
         success_rate = (s2 / total * 100.0) if total else 0.0
         avg_ms = (lat_sum / lat_cnt) if lat_cnt else 0.0
         stdev_ms = math.sqrt(welford_m2 / lat_cnt) if lat_cnt >= 2 else 0.0
+        apdex_score = ((apdex_sat + 0.5 * apdex_tol) / total) if total else 0.0
 
         return {
             "total_requests": total,
@@ -543,12 +574,14 @@ class Metrics:
             "timeouts": timeouts,
             "conn_errors": conn_err,
             "other_errors": other_err,
+            "assertion_failures": assert_err,
             "status_codes": status_snapshot,
             "elapsed_sec": round(elapsed, 2),
             "rps": round(rps, 2),
             "data_mb": round(mb_received, 2),
             "throughput_mb_s": round(mb_per_sec, 2),
             "success_rate_pct": round(success_rate, 2),
+            "apdex_score": round(apdex_score, 3),
             "min_ms": round(min_ms, 2),
             "avg_ms": round(avg_ms, 2),
             "stdev_ms": round(stdev_ms, 2),
@@ -714,6 +747,7 @@ def export_html(path: Path, result: dict[str, Any]) -> None:
     <div class="card"><div class="label">Total Pedidos</div><div class="val">{int(result.get("total_requests", 0)):,}</div></div>
     <div class="card"><div class="label">RPS Médio</div><div class="val">{result.get("rps", 0)}</div></div>
     <div class="card"><div class="label">Taxa 2xx</div><div class="val">{result.get("success_rate_pct", 0)}%</div></div>
+    <div class="card"><div class="label">Apdex</div><div class="val">{result.get("apdex_score", 0)}</div></div>
     <div class="card"><div class="label">Latência Média</div><div class="val">{result.get("avg_ms", 0)} ms</div></div>
     <div class="card"><div class="label">Desvio Padrão</div><div class="val">{result.get("stdev_ms", 0)} ms</div></div>
     <div class="card"><div class="label">p50 / p95 / p99</div><div class="val">{result.get("p50_ms", 0)} / {result.get("p95_ms", 0)} / {result.get("p99_ms", 0)} ms</div></div>
@@ -789,7 +823,7 @@ def build_ui(data: dict[str, Any], progress: Progress) -> Layout:
     right.add_column(style="bright_yellow", justify="right")
     right.add_column(style="bold white")
     right.add_row("RPS Atual:", f"[bold cyan]{float(data['rps']):.2f}[/]")
-    right.add_row("Taxa 2xx:", f"[bold green]{float(data['success_rate_pct']):.1f}%[/]")
+    right.add_row("Taxa 2xx / Apdex:", f"[bold green]{float(data['success_rate_pct']):.1f}%[/] / [bold yellow]{float(data['apdex_score']):.3f}[/]")
     right.add_row(
         "Min / Méd / Máx:",
         f"[bold blue]{float(data['min_ms']):.1f} / {float(data['avg_ms']):.1f} / {float(data['max_ms']):.1f} ms[/]",
@@ -826,6 +860,50 @@ def _http_version_str(resp: urllib3.BaseHTTPResponse) -> str:
     return "HTTP/1.1"
 
 
+def preflight_check(
+    pool: urllib3.PoolManager,
+    method: str,
+    url: str,
+    headers: dict[str, str],
+    body: bytes | None,
+    timeout: urllib3.Timeout,
+    follow_redirects: bool,
+) -> dict[str, Any]:
+    """Executa uma sonda rápida antes do benchmark para diagnosticar DNS/TLS/status inicial."""
+    retries = urllib3.Retry(total=False, redirect=5 if follow_redirects else False)
+    t0 = time.perf_counter()
+    resp = None
+    try:
+        resp = pool.request(
+            method,
+            url,
+            body=body,
+            headers=headers,
+            timeout=timeout,
+            retries=retries,
+            preload_content=False,
+            decode_content=False,
+        )
+        for _ in resp.stream(16384, decode_content=False):
+            break
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        return {
+            "ok": True,
+            "status": resp.status,
+            "server": resp.headers.get("Server", "-"),
+            "http_version": _http_version_str(resp),
+            "latency_ms": round(elapsed_ms, 2),
+        }
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    finally:
+        if resp is not None:
+            try:
+                resp.release_conn()
+            except Exception:
+                pass
+
+
 def worker_loop(
     pool: urllib3.PoolManager,
     stop_event: threading.Event,
@@ -842,6 +920,8 @@ def worker_loop(
     backoff: BackoffController | None,
     circuit_breaker: CircuitBreaker | None,
     start_delay: float,
+    expect_status: int | None = None,
+    expect_bytes: bytes | None = None,
 ) -> None:
     perf_counter = time.perf_counter
     is_stopped = stop_event.is_set
@@ -879,9 +959,20 @@ def worker_loop(
                 decode_content=False,
             )
             num_bytes = 0
-            for chunk in resp.stream(65536, decode_content=False):
+            captured = bytearray() if expect_bytes is not None else None
+            decode_flag = expect_bytes is not None
+            for chunk in resp.stream(65536, decode_content=decode_flag):
                 num_bytes += len(chunk)
+                if captured is not None and len(captured) < 262_144:
+                    captured.extend(chunk[: 262_144 - len(captured)])
             elapsed_ms = (perf_counter() - t0) * 1000.0
+
+            assertion_ok = True
+            if expect_status is not None and resp.status != expect_status:
+                assertion_ok = False
+            if assertion_ok and expect_bytes is not None and captured is not None:
+                if expect_bytes not in captured:
+                    assertion_ok = False
 
             if circuit_breaker is not None:
                 circuit_breaker.record_success()
@@ -896,6 +987,7 @@ def worker_loop(
                     elapsed_ms,
                     num_bytes,
                     _http_version_str(resp),
+                    assertion_ok=assertion_ok,
                 )
         except urllib3.exceptions.TimeoutError:
             if is_warmed():
@@ -945,6 +1037,17 @@ def run_load_test(args: argparse.Namespace) -> dict[str, Any]:
     max_consecutive_errors = int(getattr(args, "max_consecutive_errors", 50))
     if max_consecutive_errors < 0:
         raise ValueError("--max-consecutive-errors não pode ser negativo.")
+    connect_timeout_val = getattr(args, "connect_timeout", None)
+    connect_timeout = float(connect_timeout_val) if connect_timeout_val is not None else args.timeout
+    if connect_timeout <= 0:
+        raise ValueError("--connect-timeout deve ser > 0.")
+    apdex_t = float(getattr(args, "apdex_t", 200.0))
+    if apdex_t <= 0:
+        raise ValueError("--apdex-t deve ser > 0.")
+    expect_status = getattr(args, "expect_status", None)
+    expect_text = getattr(args, "expect_text", None)
+    expect_bytes = expect_text.encode("utf-8") if expect_text is not None else None
+    skip_preflight = bool(getattr(args, "skip_preflight", False))
 
     url = normalize_url(args.url)
     headers = apply_auth_headers(
@@ -980,7 +1083,17 @@ def run_load_test(args: argparse.Namespace) -> dict[str, Any]:
         block=False,
         ssl_context=ssl_context,
     )
-    req_timeout = urllib3.Timeout(connect=args.timeout, read=args.timeout)
+    req_timeout = urllib3.Timeout(connect=connect_timeout, read=args.timeout)
+
+    if not quiet and not skip_preflight:
+        probe = preflight_check(pool, method, url, headers, body_bytes, req_timeout, args.follow_redirects)
+        if probe.get("ok"):
+            console.print(
+                f"[bold green]Pre-flight OK:[/] {probe['http_version']} {probe['status']} "
+                f"({probe['latency_ms']} ms, Server: {probe['server']})"
+            )
+        else:
+            console.print(f"[bold yellow]Aviso Pre-flight:[/] {probe.get('error')}")
 
     stop_event = threading.Event()
     warmup_done_event = threading.Event()
@@ -997,7 +1110,7 @@ def run_load_test(args: argparse.Namespace) -> dict[str, Any]:
     except ValueError:
         pass
 
-    metrics = Metrics()
+    metrics = Metrics(apdex_t_ms=apdex_t)
     scheme = urlparse(url).scheme.upper()
     progress = Progress(
         SpinnerColumn(),
@@ -1051,6 +1164,8 @@ def run_load_test(args: argparse.Namespace) -> dict[str, Any]:
                     backoff,
                     circuit_breaker,
                     (idx / concurrency) * ramp_up if ramp_up > 0 else 0.0,
+                    expect_status,
+                    expect_bytes,
                 )
                 for idx in range(concurrency)
             ]
@@ -1124,11 +1239,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=f"Concorrência máxima 1-{MAX_CONCURRENCY} (padrão: 50)",
     )
     parser.add_argument("-n", "--requests", type=int, default=0, help="Número total de pedidos (0 = sem limite)")
-    parser.add_argument("-t", "--timeout", type=float, default=5.0, help="Timeout por pedido em seg (padrão: 5.0)")
+    parser.add_argument("-t", "--timeout", type=float, default=5.0, help="Timeout de leitura por pedido em seg (padrão: 5.0)")
+    parser.add_argument("--connect-timeout", type=float, default=None, help="Timeout de ligação TCP/TLS em seg (padrão: igual a -t)")
     parser.add_argument("-d", "--duration", type=float, default=0.0, help="Duração máxima em seg (0 = até Ctrl+C)")
     parser.add_argument("--warmup", type=float, default=0.0, help="Duração de aquecimento em seg antes de medir (padrão: 0)")
     parser.add_argument("--ramp-up", type=float, default=0.0, help="Arranque gradual dos workers em seg (padrão: 0)")
     parser.add_argument("--max-rps", type=float, default=0.0, help="Limite global aproximado de RPS (0 = sem limite)")
+    parser.add_argument("--apdex-t", type=float, default=200.0, help="Limiar T do índice Apdex em ms (padrão: 200.0)")
+    parser.add_argument("--expect-status", type=int, default=None, help="Código HTTP esperado para validação funcional (ex.: 200)")
+    parser.add_argument("--expect-text", default=None, help="Texto obrigatório esperado no corpo da resposta")
+    parser.add_argument("--skip-preflight", action="store_true", help="Ignorar sonda inicial de conectividade pre-flight")
     parser.add_argument(
         "--respect-retry-after",
         action=argparse.BooleanOptionalAction,
@@ -1184,10 +1304,15 @@ def main() -> None:
             args.concurrency != 50,
             args.requests != 0,
             args.timeout != 5.0,
+            args.connect_timeout is not None,
             args.duration != 0.0,
             args.warmup != 0.0,
             args.ramp_up != 0.0,
             args.max_rps != 0.0,
+            args.apdex_t != 200.0,
+            args.expect_status is not None,
+            args.expect_text is not None,
+            args.skip_preflight,
             args.respect_retry_after is True,
             args.max_error_rate is not None,
             args.max_consecutive_errors != 50,
