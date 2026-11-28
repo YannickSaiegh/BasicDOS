@@ -1,6 +1,6 @@
-import asyncio
 import csv
 import json
+import threading
 from pathlib import Path
 
 import pytest
@@ -59,10 +59,10 @@ def test_load_request_body(tmp_path: Path) -> None:
 
 def test_metrics_status_codes_min_max_percentiles_and_reset() -> None:
     m = main.Metrics()
-    m.record_response(200, 10.0, 100, "HTTP/2")
-    m.record_response(200, 20.0, 200, "HTTP/2")
-    m.record_response(404, 50.0, 50, "HTTP/2")
-    m.record_response(503, 100.0, 10, "HTTP/2")
+    m.record_response(200, 10.0, 100, "HTTP/1.1")
+    m.record_response(200, 20.0, 200, "HTTP/1.1")
+    m.record_response(404, 50.0, 50, "HTTP/1.1")
+    m.record_response(503, 100.0, 10, "HTTP/1.1")
     m.record_timeout()
 
     summary = m.summary()
@@ -75,7 +75,7 @@ def test_metrics_status_codes_min_max_percentiles_and_reset() -> None:
     assert summary["min_ms"] == 10.0
     assert summary["max_ms"] == 100.0
     assert summary["avg_ms"] == 45.0
-    assert summary["http_version"] == "HTTP/2"
+    assert summary["http_version"] == "HTTP/1.1"
 
     m.reset()
     after_reset = m.summary()
@@ -102,14 +102,10 @@ def test_export_csv_creates_and_appends(tmp_path: Path) -> None:
 
 
 def test_token_bucket_rate_limiter() -> None:
-    async def run() -> int:
-        limiter = main.TokenBucketRateLimiter(100.0)
-        stop_event = asyncio.Event()
-        for _ in range(3):
-            await limiter.acquire(stop_event)
-        return 3
-
-    assert asyncio.run(run()) == 3
+    limiter = main.TokenBucketRateLimiter(100.0)
+    stop_event = threading.Event()
+    for _ in range(3):
+        assert limiter.acquire(stop_event) is True
 
 
 def test_request_budget_exact_claiming() -> None:
@@ -124,7 +120,7 @@ def test_request_budget_exact_claiming() -> None:
 def test_metrics_fast_percentiles_and_cached_summary() -> None:
     m = main.Metrics()
     for i in range(1, 101):
-        m.record_response(200, float(i), 10, "HTTP/2")
+        m.record_response(200, float(i), 10, "HTTP/1.1")
 
     s_fast = m.summary(fast=True)
     s_full = m.summary(fast=False)
@@ -139,12 +135,9 @@ def test_parse_retry_after_and_backoff() -> None:
     assert main.parse_retry_after(None, default_sec=1.5) == 1.5
     assert main.parse_retry_after("invalid", default_sec=3.0) == 3.0
 
-    async def run() -> None:
-        ctrl = main.BackoffController()
-        ctrl.trigger(0.02)
-        await ctrl.wait_if_needed(asyncio.Event())
-
-    asyncio.run(run())
+    ctrl = main.BackoffController()
+    ctrl.trigger(0.02)
+    ctrl.wait_if_needed(threading.Event())
 
 
 def test_build_arg_parser_flags() -> None:
@@ -160,12 +153,11 @@ def test_build_arg_parser_flags() -> None:
             "2.5",
             "--ramp-up",
             "5",
-            "--no-respect-retry-after",
+            "--respect-retry-after",
             "--max-error-rate",
             "5.0",
             "--bearer",
             "abc",
-            "--no-http2",
             "--quiet",
             "--csv",
             "out.csv",
@@ -176,9 +168,8 @@ def test_build_arg_parser_flags() -> None:
     assert args.concurrency == 50
     assert args.warmup == 2.5
     assert args.ramp_up == 5.0
-    assert args.respect_retry_after is False
+    assert args.respect_retry_after is True
     assert args.max_error_rate == 5.0
     assert args.bearer == "abc"
-    assert args.http2 is False
     assert args.quiet is True
     assert args.csv == "out.csv"

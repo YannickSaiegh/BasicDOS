@@ -1,15 +1,16 @@
 import argparse
-import asyncio
 import base64
 import csv
-import importlib.util
 import itertools
 import json
 import os
 import signal
+import ssl
 import sys
+import threading
 import time
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -17,7 +18,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-import httpx
+import urllib3
 from rich.align import Align
 from rich.console import Console
 from rich.layout import Layout
@@ -28,7 +29,7 @@ from rich.table import Table
 
 console = Console()
 MAX_LATENCY_SAMPLES = 50_000
-HAS_H2 = importlib.util.find_spec("h2") is not None
+LIVE_PERCENTILE_WINDOW = 4_096
 
 
 def clear_screen() -> None:
@@ -43,7 +44,7 @@ def print_banner() -> None:
 ⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢀⣴⣿⣿⣿⣿⣿⣿⠁⠀⠿⢿⣿⡿⣿⣿⡆⠀  [bright_yellow]╚══════════════════════════════╝[/]
 ⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢀⣴⣿⣿⣿⣿⣿⣿⣿⣿⣦⣤⣴⣿⠃⠀⠿⣿⡇⠀  [bright_yellow][[/][bold red]WARNING[/][bright_yellow]][/] [bold white]Authorized Testing Only[/]
 ⠀⠀⠀⠀⠀⠀⠀⠀⣠⣾⣿⣿⣿⣿⣿⣿⡿⠋⠁⣿⠟⣿⣿⢿⣧⣤⣴⣿⡇⠀  [bright_yellow][[/][bold cyan]INFO[/][bright_yellow]][/] [bold white]Press Ctrl+C to Stop[/]
-⠀⠀⠀⠀⢀⣠⣴⣿⣿⣿⣿⣿⣿⣿⣿⣿⣷⠀⠀⠀⠀⠘⠁⢸⠟⢻⣿⡿⠀⠀  [bright_yellow][[/][bold green]MODE[/][bright_yellow]][/] [bold white]Async HTTPS | HTTP/2 | Stats[/]
+⠀⠀⠀⠀⢀⣠⣴⣿⣿⣿⣿⣿⣿⣿⣿⣿⣷⠀⠀⠀⠀⠘⠁⢸⠟⢻⣿⡿⠀⠀  [bright_yellow][[/][bold green]MODE[/][bright_yellow]][/] [bold white]HTTP/HTTPS Keep-Alive Pool[/]
 ⠀⠀⠙⠻⢿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣴⣇⢀⣤⠀⠀⠀⠀⠘⣿⠃⠀⠀
 ⠀⠀⠀⠀⠀⢈⣽⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣴⣿⢀⣴⣾⠇⠀⠀⠀
 ⠀⠀⣀⣤⣶⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⠏⠀⠀⠀⠀
@@ -103,12 +104,12 @@ def interactive_wizard() -> argparse.Namespace:
     )
 
     concurrency_str = prompt_choice(
-        "Nível de Concorrência (Workers Async)",
+        "Nível de Concorrência (Workers Keep-Alive)",
         [
             ("25", "Leve (25 workers)"),
-            ("100", "Médio (100 workers)"),
-            ("250", "Alto (250 workers)"),
-            ("500", "Intensivo (500 workers)"),
+            ("50", "Médio (50 workers)"),
+            ("100", "Alto (100 workers)"),
+            ("200", "Intensivo (200 workers)"),
         ],
         default_idx=2,
     )
@@ -136,7 +137,7 @@ def interactive_wizard() -> argparse.Namespace:
     )
 
     warmup_str = prompt_choice(
-        "Fase de Warmup (Aquecimento TLS/HTTP2)",
+        "Fase de Warmup (Aquecimento TLS/Pool)",
         [
             ("0", "Sem warmup"),
             ("3", "3 segundos de warmup"),
@@ -162,15 +163,6 @@ def interactive_wizard() -> argparse.Namespace:
             ("100", "Até ~100 req/s"),
             ("500", "Até ~500 req/s"),
             ("1000", "Até ~1.000 req/s"),
-        ],
-        default_idx=1,
-    )
-
-    http2_str = prompt_choice(
-        "Protocolo HTTPS / HTTP/2",
-        [
-            ("true", "Ativar HTTP/2 sobre HTTPS (multiplexing + keep-alive)"),
-            ("false", "Usar apenas HTTP/1.1"),
         ],
         default_idx=1,
     )
@@ -235,8 +227,7 @@ def interactive_wizard() -> argparse.Namespace:
         warmup=float(warmup_str),
         ramp_up=0.0,
         max_rps=float(max_rps_str),
-        http2=(http2_str == "true"),
-        respect_retry_after=True,
+        respect_retry_after=False,
         max_error_rate=None,
         header=headers,
         bearer=None,
@@ -252,18 +243,18 @@ def interactive_wizard() -> argparse.Namespace:
 
 
 class TokenBucketRateLimiter:
-    """Rate limiter assíncrono global para limitar RPS aproximado."""
+    """Rate limiter thread-safe para limitar RPS aproximado."""
 
     def __init__(self, rate_per_sec: float) -> None:
         self.rate = rate_per_sec
         self.capacity = max(1.0, rate_per_sec)
         self.tokens = self.capacity
         self.updated_at = time.perf_counter()
-        self._lock = asyncio.Lock()
+        self._lock = threading.Lock()
 
-    async def acquire(self, stop_event: asyncio.Event) -> None:
+    def acquire(self, stop_event: threading.Event) -> bool:
         while not stop_event.is_set():
-            async with self._lock:
+            with self._lock:
                 now = time.perf_counter()
                 elapsed = max(0.0, now - self.updated_at)
                 self.updated_at = now
@@ -271,39 +262,39 @@ class TokenBucketRateLimiter:
 
                 if self.tokens >= 1.0:
                     self.tokens -= 1.0
-                    return
+                    return True
 
                 wait_time = (1.0 - self.tokens) / self.rate
 
-            try:
-                await asyncio.wait_for(stop_event.wait(), timeout=min(wait_time, 0.25))
-            except asyncio.TimeoutError:
-                continue
+            if stop_event.wait(timeout=min(wait_time, 0.1)):
+                return False
+        return False
 
 
 class BackoffController:
     """Coordena pausas respeitosas quando o servidor envia HTTP 429/503 com Retry-After."""
 
-    __slots__ = ("_until",)
+    __slots__ = ("_until", "_lock")
 
     def __init__(self) -> None:
         self._until = 0.0
+        self._lock = threading.Lock()
 
     def trigger(self, delay_sec: float) -> None:
         clamped = min(max(delay_sec, 0.0), 60.0)
         target = time.perf_counter() + clamped
-        if target > self._until:
-            self._until = target
+        with self._lock:
+            if target > self._until:
+                self._until = target
 
-    async def wait_if_needed(self, stop_event: asyncio.Event) -> None:
+    def wait_if_needed(self, stop_event: threading.Event) -> None:
         while not stop_event.is_set():
-            remaining = self._until - time.perf_counter()
+            with self._lock:
+                remaining = self._until - time.perf_counter()
             if remaining <= 0.0:
                 return
-            try:
-                await asyncio.wait_for(stop_event.wait(), timeout=min(remaining, 0.25))
-            except asyncio.TimeoutError:
-                continue
+            if stop_event.wait(timeout=min(remaining, 0.1)):
+                return
 
 
 def parse_retry_after(header_val: str | None, default_sec: float = 1.0) -> float:
@@ -328,21 +319,20 @@ def parse_retry_after(header_val: str | None, default_sec: float = 1.0) -> float
 
 
 class RequestBudget:
-    """Contador leve para garantir número exato de pedidos (-n) sem overshoot."""
+    """Contador thread-safe para garantir número exato de pedidos (-n) sem overshoot."""
 
-    __slots__ = ("remaining",)
+    __slots__ = ("remaining", "_lock")
 
     def __init__(self, total: int) -> None:
         self.remaining = total
+        self._lock = threading.Lock()
 
     def claim(self) -> bool:
-        if self.remaining <= 0:
-            return False
-        self.remaining -= 1
-        return True
-
-
-LIVE_PERCENTILE_WINDOW = 4_096
+        with self._lock:
+            if self.remaining <= 0:
+                return False
+            self.remaining -= 1
+            return True
 
 
 @dataclass(slots=True)
@@ -368,120 +358,143 @@ class Metrics:
     last_http_version: str = "-"
     last_event_code: str = "init"
     last_event_detail: str = "A iniciar..."
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def reset(self) -> None:
-        self.total_requests = 0
-        self.success_2xx = 0
-        self.redirect_3xx = 0
-        self.client_4xx = 0
-        self.server_5xx = 0
-        self.timeouts = 0
-        self.conn_errors = 0
-        self.other_errors = 0
-        self.bytes_received = 0
-        self.status_codes.clear()
-        self.min_latency_ms = None
-        self.max_latency_ms = None
-        self._latency_sum_ms = 0.0
-        self._latency_count = 0
-        self._cached_pct_key = (-1, False)
-        self._cached_pct = (0.0, 0.0, 0.0)
-        self.latencies_ms.clear()
-        self.start_perf = time.perf_counter()
-        self.last_event_code = "init"
-        self.last_event_detail = "Medição iniciada"
+        with self._lock:
+            self.total_requests = 0
+            self.success_2xx = 0
+            self.redirect_3xx = 0
+            self.client_4xx = 0
+            self.server_5xx = 0
+            self.timeouts = 0
+            self.conn_errors = 0
+            self.other_errors = 0
+            self.bytes_received = 0
+            self.status_codes.clear()
+            self.min_latency_ms = None
+            self.max_latency_ms = None
+            self._latency_sum_ms = 0.0
+            self._latency_count = 0
+            self._cached_pct_key = (-1, False)
+            self._cached_pct = (0.0, 0.0, 0.0)
+            self.latencies_ms.clear()
+            self.start_perf = time.perf_counter()
+            self.last_event_code = "init"
+            self.last_event_detail = "Medição iniciada"
 
     def record_response(self, status_code: int, elapsed_ms: float, num_bytes: int, http_version: str) -> None:
-        self.total_requests += 1
-        self._latency_sum_ms += elapsed_ms
-        self._latency_count += 1
-        self.latencies_ms.append(elapsed_ms)
-        self.bytes_received += num_bytes
-        self.status_codes[status_code] = self.status_codes.get(status_code, 0) + 1
+        with self._lock:
+            self.total_requests += 1
+            self._latency_sum_ms += elapsed_ms
+            self._latency_count += 1
+            self.latencies_ms.append(elapsed_ms)
+            self.bytes_received += num_bytes
+            self.status_codes[status_code] = self.status_codes.get(status_code, 0) + 1
 
-        if self.min_latency_ms is None or elapsed_ms < self.min_latency_ms:
-            self.min_latency_ms = elapsed_ms
-        if self.max_latency_ms is None or elapsed_ms > self.max_latency_ms:
-            self.max_latency_ms = elapsed_ms
+            if self.min_latency_ms is None or elapsed_ms < self.min_latency_ms:
+                self.min_latency_ms = elapsed_ms
+            if self.max_latency_ms is None or elapsed_ms > self.max_latency_ms:
+                self.max_latency_ms = elapsed_ms
 
-        if http_version:
-            self.last_http_version = http_version
+            if http_version:
+                self.last_http_version = http_version
 
-        if 200 <= status_code < 300:
-            self.success_2xx += 1
-        elif 300 <= status_code < 400:
-            self.redirect_3xx += 1
-        elif 400 <= status_code < 500:
-            self.client_4xx += 1
-        elif 500 <= status_code < 600:
-            self.server_5xx += 1
+            if 200 <= status_code < 300:
+                self.success_2xx += 1
+            elif 300 <= status_code < 400:
+                self.redirect_3xx += 1
+            elif 400 <= status_code < 500:
+                self.client_4xx += 1
+            elif 500 <= status_code < 600:
+                self.server_5xx += 1
 
-        self.last_event_code = "ok" if 200 <= status_code < 400 else "http_err"
-        self.last_event_detail = f"{http_version} {status_code} ({elapsed_ms:.1f} ms)"
+            self.last_event_code = "ok" if 200 <= status_code < 400 else "http_err"
+            self.last_event_detail = f"{http_version} {status_code} ({elapsed_ms:.1f} ms)"
 
     def record_timeout(self) -> None:
-        self.total_requests += 1
-        self.timeouts += 1
-        self.last_event_code = "timeout"
-        self.last_event_detail = "Timeout"
+        with self._lock:
+            self.total_requests += 1
+            self.timeouts += 1
+            self.last_event_code = "timeout"
+            self.last_event_detail = "Timeout"
 
     def record_conn_error(self) -> None:
-        self.total_requests += 1
-        self.conn_errors += 1
-        self.last_event_code = "conn_err"
-        self.last_event_detail = "Erro de ligação / TLS"
+        with self._lock:
+            self.total_requests += 1
+            self.conn_errors += 1
+            self.last_event_code = "conn_err"
+            self.last_event_detail = "Erro de ligação / TLS"
 
     def record_other_error(self, msg: str) -> None:
-        self.total_requests += 1
-        self.other_errors += 1
-        self.last_event_code = "other_err"
-        self.last_event_detail = msg.strip().splitlines()[0][:45] if msg.strip() else "Erro desconhecido"
-
-    def _percentiles_ms(self, fast: bool = False) -> tuple[float, float, float]:
-        cache_key = (self._latency_count, fast)
-        if cache_key == self._cached_pct_key:
-            return self._cached_pct
-
-        n_total = len(self.latencies_ms)
-        if n_total == 0:
-            return 0.0, 0.0, 0.0
-
-        if fast and n_total > LIVE_PERCENTILE_WINDOW:
-            samples = list(itertools.islice(self.latencies_ms, n_total - LIVE_PERCENTILE_WINDOW, n_total))
-        else:
-            samples = list(self.latencies_ms)
-
-        samples.sort()
-        n = len(samples)
-        last_idx = n - 1
-        p50 = samples[int(0.50 * last_idx)]
-        p95 = samples[int(0.95 * last_idx)]
-        p99 = samples[int(0.99 * last_idx)]
-        self._cached_pct_key = cache_key
-        self._cached_pct = (p50, p95, p99)
-        return p50, p95, p99
+        with self._lock:
+            self.total_requests += 1
+            self.other_errors += 1
+            self.last_event_code = "other_err"
+            self.last_event_detail = msg.strip().splitlines()[0][:45] if msg.strip() else "Erro desconhecido"
 
     def summary(self, fast: bool = False) -> dict[str, Any]:
-        elapsed = max(time.perf_counter() - self.start_perf, 1e-6)
-        rps = self.total_requests / elapsed
-        mb_received = self.bytes_received / (1024 * 1024)
+        with self._lock:
+            total = self.total_requests
+            s2 = self.success_2xx
+            s3 = self.redirect_3xx
+            s4 = self.client_4xx
+            s5 = self.server_5xx
+            timeouts = self.timeouts
+            conn_err = self.conn_errors
+            other_err = self.other_errors
+            bytes_rx = self.bytes_received
+            status_snapshot = dict(sorted(self.status_codes.items()))
+            min_ms = self.min_latency_ms if self.min_latency_ms is not None else 0.0
+            max_ms = self.max_latency_ms if self.max_latency_ms is not None else 0.0
+            lat_sum = self._latency_sum_ms
+            lat_cnt = self._latency_count
+            start_perf = self.start_perf
+            http_ver = self.last_http_version
+            ev_code = self.last_event_code
+            ev_detail = self.last_event_detail
+
+            cache_key = (lat_cnt, fast)
+            if cache_key == self._cached_pct_key:
+                samples: list[float] | None = None
+                p50_ms, p95_ms, p99_ms = self._cached_pct
+            else:
+                n_total = len(self.latencies_ms)
+                if n_total == 0:
+                    samples = None
+                    p50_ms = p95_ms = p99_ms = 0.0
+                elif fast and n_total > LIVE_PERCENTILE_WINDOW:
+                    samples = list(itertools.islice(self.latencies_ms, n_total - LIVE_PERCENTILE_WINDOW, n_total))
+                else:
+                    samples = list(self.latencies_ms)
+
+        if samples is not None:
+            samples.sort()
+            last_idx = len(samples) - 1
+            p50_ms = samples[int(0.50 * last_idx)]
+            p95_ms = samples[int(0.95 * last_idx)]
+            p99_ms = samples[int(0.99 * last_idx)]
+            with self._lock:
+                self._cached_pct_key = cache_key
+                self._cached_pct = (p50_ms, p95_ms, p99_ms)
+
+        elapsed = max(time.perf_counter() - start_perf, 1e-6)
+        rps = total / elapsed
+        mb_received = bytes_rx / (1024 * 1024)
         mb_per_sec = mb_received / elapsed
-        success_rate = (self.success_2xx / self.total_requests * 100.0) if self.total_requests else 0.0
-        avg_ms = (self._latency_sum_ms / self._latency_count) if self._latency_count else 0.0
-        min_ms = self.min_latency_ms if self.min_latency_ms is not None else 0.0
-        max_ms = self.max_latency_ms if self.max_latency_ms is not None else 0.0
-        p50_ms, p95_ms, p99_ms = self._percentiles_ms(fast=fast)
+        success_rate = (s2 / total * 100.0) if total else 0.0
+        avg_ms = (lat_sum / lat_cnt) if lat_cnt else 0.0
 
         return {
-            "total_requests": self.total_requests,
-            "success_2xx": self.success_2xx,
-            "redirect_3xx": self.redirect_3xx,
-            "client_4xx": self.client_4xx,
-            "server_5xx": self.server_5xx,
-            "timeouts": self.timeouts,
-            "conn_errors": self.conn_errors,
-            "other_errors": self.other_errors,
-            "status_codes": dict(sorted(self.status_codes.items())),
+            "total_requests": total,
+            "success_2xx": s2,
+            "redirect_3xx": s3,
+            "client_4xx": s4,
+            "server_5xx": s5,
+            "timeouts": timeouts,
+            "conn_errors": conn_err,
+            "other_errors": other_err,
+            "status_codes": status_snapshot,
             "elapsed_sec": round(elapsed, 2),
             "rps": round(rps, 2),
             "data_mb": round(mb_received, 2),
@@ -493,9 +506,9 @@ class Metrics:
             "p50_ms": round(p50_ms, 2),
             "p95_ms": round(p95_ms, 2),
             "p99_ms": round(p99_ms, 2),
-            "http_version": self.last_http_version,
-            "last_event_code": self.last_event_code,
-            "last_event": self.last_event_detail,
+            "http_version": http_ver,
+            "last_event_code": ev_code,
+            "last_event": ev_detail,
         }
 
 
@@ -632,39 +645,49 @@ def build_ui(data: dict[str, Any], progress: Progress) -> Layout:
     return layout
 
 
-async def worker_task(
-    client: httpx.AsyncClient,
-    stop_event: asyncio.Event,
-    warmup_done_event: asyncio.Event,
+def _http_version_str(resp: urllib3.BaseHTTPResponse) -> str:
+    ver = getattr(resp, "version", None)
+    if ver == 11:
+        return "HTTP/1.1"
+    if ver == 10:
+        return "HTTP/1.0"
+    if ver == 20:
+        return "HTTP/2"
+    return "HTTP/1.1"
+
+
+def worker_loop(
+    pool: urllib3.PoolManager,
+    stop_event: threading.Event,
+    warmup_done_event: threading.Event,
     metrics: Metrics,
     method: str,
     url: str,
+    headers: dict[str, str],
     body: bytes | None,
+    timeout: urllib3.Timeout,
+    follow_redirects: bool,
     rate_limiter: TokenBucketRateLimiter | None,
     budget: RequestBudget | None,
-    backoff: BackoffController | None = None,
-    start_delay: float = 0.0,
+    backoff: BackoffController | None,
+    start_delay: float,
 ) -> None:
     perf_counter = time.perf_counter
     is_stopped = stop_event.is_set
     is_warmed = warmup_done_event.is_set
+    retries = urllib3.Retry(total=False, redirect=5 if follow_redirects else False)
 
-    if start_delay > 0.0:
-        try:
-            await asyncio.wait_for(stop_event.wait(), timeout=start_delay)
-            return
-        except asyncio.TimeoutError:
-            pass
+    if start_delay > 0.0 and stop_event.wait(timeout=start_delay):
+        return
 
     while not is_stopped():
         if backoff is not None:
-            await backoff.wait_if_needed(stop_event)
+            backoff.wait_if_needed(stop_event)
             if is_stopped():
                 break
 
         if rate_limiter is not None:
-            await rate_limiter.acquire(stop_event)
-            if is_stopped():
+            if not rate_limiter.acquire(stop_event):
                 break
 
         if budget is not None and is_warmed():
@@ -672,37 +695,57 @@ async def worker_task(
                 break
 
         t0 = perf_counter()
+        resp = None
         try:
-            async with client.stream(method, url, content=body) as resp:
-                num_bytes = 0
-                async for chunk in resp.aiter_raw():
-                    num_bytes += len(chunk)
-                elapsed_ms = (perf_counter() - t0) * 1000.0
-                if backoff is not None and resp.status_code in {429, 503}:
-                    delay = parse_retry_after(resp.headers.get("Retry-After"), default_sec=1.0)
-                    backoff.trigger(delay)
-                if is_warmed():
-                    metrics.record_response(
-                        resp.status_code,
-                        elapsed_ms,
-                        num_bytes,
-                        resp.http_version,
-                    )
-        except httpx.TimeoutException:
+            resp = pool.request(
+                method,
+                url,
+                body=body,
+                headers=headers,
+                timeout=timeout,
+                retries=retries,
+                preload_content=False,
+                decode_content=False,
+            )
+            num_bytes = 0
+            for chunk in resp.stream(65536, decode_content=False):
+                num_bytes += len(chunk)
+            elapsed_ms = (perf_counter() - t0) * 1000.0
+
+            if backoff is not None and resp.status in {429, 503}:
+                delay = parse_retry_after(resp.headers.get("Retry-After"), default_sec=1.0)
+                backoff.trigger(delay)
+
+            if is_warmed():
+                metrics.record_response(
+                    resp.status,
+                    elapsed_ms,
+                    num_bytes,
+                    _http_version_str(resp),
+                )
+        except urllib3.exceptions.TimeoutError:
             if is_warmed():
                 metrics.record_timeout()
-        except httpx.ConnectError:
+        except (urllib3.exceptions.NewConnectionError, urllib3.exceptions.SSLError, urllib3.exceptions.MaxRetryError) as exc:
             if is_warmed():
-                metrics.record_conn_error()
-        except httpx.HTTPError as exc:
-            if is_warmed():
-                metrics.record_other_error(str(exc))
+                if isinstance(exc, urllib3.exceptions.MaxRetryError) and isinstance(
+                    exc.reason, urllib3.exceptions.TimeoutError
+                ):
+                    metrics.record_timeout()
+                else:
+                    metrics.record_conn_error()
         except Exception as exc:
             if is_warmed():
                 metrics.record_other_error(str(exc))
+        finally:
+            if resp is not None:
+                try:
+                    resp.release_conn()
+                except Exception:
+                    pass
 
 
-async def run_load_test(args: argparse.Namespace) -> dict[str, Any]:
+def run_load_test(args: argparse.Namespace) -> dict[str, Any]:
     if args.concurrency < 1:
         raise ValueError("A concorrência (-c) deve ser >= 1.")
     if args.timeout <= 0:
@@ -726,41 +769,52 @@ async def run_load_test(args: argparse.Namespace) -> dict[str, Any]:
         bearer=getattr(args, "bearer", None),
         basic_auth=getattr(args, "basic_auth", None),
     )
+    if "Connection" not in headers and "connection" not in headers:
+        headers["Connection"] = "keep-alive"
+
     raw_body = load_request_body(args.data, getattr(args, "data_file", None))
     body_bytes = raw_body.encode("utf-8") if raw_body is not None else None
     method = args.method.upper()
     concurrency = args.concurrency
     quiet = bool(getattr(args, "quiet", False))
-    respect_retry_after = bool(getattr(args, "respect_retry_after", True))
+    respect_retry_after = bool(getattr(args, "respect_retry_after", False))
     rate_limiter = TokenBucketRateLimiter(args.max_rps) if args.max_rps > 0 else None
     budget = RequestBudget(args.requests) if args.requests > 0 else None
     backoff = BackoffController() if respect_retry_after else None
 
-    use_http2 = bool(args.http2 and HAS_H2)
-    if args.http2 and not HAS_H2 and not quiet:
-        console.print("[yellow]Aviso: pacote 'h2' não instalado; a usar HTTP/1.1 (instala com pip install httpx[http2]).[/]")
+    if args.insecure:
+        urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-    stop_event = asyncio.Event()
-    warmup_done_event = asyncio.Event()
+    ssl_context = ssl.create_default_context()
+    if args.insecure:
+        ssl_context.check_hostname = False
+        ssl_context.verify_mode = ssl.CERT_NONE
+
+    pool = urllib3.PoolManager(
+        num_pools=8,
+        maxsize=concurrency,
+        block=False,
+        ssl_context=ssl_context,
+    )
+    req_timeout = urllib3.Timeout(connect=args.timeout, read=args.timeout)
+
+    stop_event = threading.Event()
+    warmup_done_event = threading.Event()
     if args.warmup == 0:
         warmup_done_event.set()
 
-    loop = asyncio.get_running_loop()
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        try:
-            loop.add_signal_handler(sig, stop_event.set)
-        except NotImplementedError:
-            pass
+    prev_sigint = signal.getsignal(signal.SIGINT)
 
-    limits = httpx.Limits(
-        max_connections=concurrency,
-        max_keepalive_connections=concurrency,
-        keepalive_expiry=60.0,
-    )
-    timeout = httpx.Timeout(args.timeout)
+    def _on_sigint(_signum: int, _frame: Any) -> None:
+        stop_event.set()
+
+    try:
+        signal.signal(signal.SIGINT, _on_sigint)
+    except ValueError:
+        pass
+
     metrics = Metrics()
-
-    proto_label = "HTTPS/HTTP2" if use_http2 else "HTTP/HTTPS"
+    scheme = urlparse(url).scheme.upper()
     progress = Progress(
         SpinnerColumn(),
         TextColumn("{task.description}"),
@@ -770,72 +824,76 @@ async def run_load_test(args: argparse.Namespace) -> dict[str, Any]:
     initial_desc = (
         f"[bold yellow]A aquecer ligações ({args.warmup:.1f}s warmup)...[/]"
         if args.warmup > 0
-        else f"[bold cyan]A executar carga assíncrona ({proto_label})... (Ctrl+C para parar)[/]"
+        else f"[bold cyan]A executar carga {scheme} ({concurrency} workers)... (Ctrl+C para parar)[/]"
     )
     progress_task_id = progress.add_task(initial_desc, total=None)
 
-    async with httpx.AsyncClient(
-        headers=headers,
-        limits=limits,
-        timeout=timeout,
-        follow_redirects=args.follow_redirects,
-        verify=not args.insecure,
-        http2=use_http2,
-    ) as client:
-        tasks = [
-            asyncio.create_task(
-                worker_task(
-                    client,
+    def lifecycle_timer() -> None:
+        if args.warmup > 0:
+            if stop_event.wait(timeout=args.warmup):
+                return
+            metrics.reset()
+            warmup_done_event.set()
+            progress.update(
+                progress_task_id,
+                description=f"[bold cyan]A executar carga {scheme} ({concurrency} workers)... (Ctrl+C para parar)[/]",
+            )
+        if args.duration and args.duration > 0:
+            stop_event.wait(timeout=args.duration)
+            stop_event.set()
+
+    timer_thread: threading.Thread | None = None
+    if args.warmup > 0 or (args.duration and args.duration > 0):
+        timer_thread = threading.Thread(target=lifecycle_timer, daemon=True)
+        timer_thread.start()
+
+    try:
+        with ThreadPoolExecutor(max_workers=concurrency) as executor:
+            futures = [
+                executor.submit(
+                    worker_loop,
+                    pool,
                     stop_event,
                     warmup_done_event,
                     metrics,
                     method,
                     url,
+                    headers,
                     body_bytes,
+                    req_timeout,
+                    args.follow_redirects,
                     rate_limiter,
                     budget,
-                    backoff=backoff,
-                    start_delay=(idx / concurrency) * ramp_up if ramp_up > 0 else 0.0,
+                    backoff,
+                    (idx / concurrency) * ramp_up if ramp_up > 0 else 0.0,
                 )
-            )
-            for idx in range(concurrency)
-        ]
+                for idx in range(concurrency)
+            ]
 
-        workers_done_task = asyncio.gather(*tasks, return_exceptions=True)
-
-        async def lifecycle_timer() -> None:
-            if args.warmup > 0:
-                await asyncio.sleep(args.warmup)
-                metrics.reset()
-                warmup_done_event.set()
-                progress.update(
-                    progress_task_id,
-                    description=f"[bold cyan]A executar carga assíncrona ({proto_label})... (Ctrl+C para parar)[/]",
-                )
-            if args.duration and args.duration > 0:
-                await asyncio.sleep(args.duration)
-                stop_event.set()
-
-        timer_task: asyncio.Task[None] | None = None
-        if args.warmup > 0 or (args.duration and args.duration > 0):
-            timer_task = asyncio.create_task(lifecycle_timer())
-
-        try:
             if quiet:
-                await workers_done_task
+                while not stop_event.is_set() and not all(f.done() for f in futures):
+                    stop_event.wait(timeout=0.05)
             else:
-                with Live(build_ui(metrics.summary(fast=True), progress), console=console, refresh_per_second=4) as live:
-                    while not stop_event.is_set() and not workers_done_task.done():
+                with Live(build_ui(metrics.summary(fast=True), progress), console=console, refresh_per_second=6) as live:
+                    while not stop_event.is_set() and not all(f.done() for f in futures):
                         live.update(build_ui(metrics.summary(fast=True), progress))
-                        await asyncio.sleep(0.25)
+                        stop_event.wait(timeout=0.15)
                     live.update(build_ui(metrics.summary(fast=False), progress))
-        except KeyboardInterrupt:
+
             stop_event.set()
-        finally:
-            stop_event.set()
-            if timer_task is not None:
-                timer_task.cancel()
-            await workers_done_task
+            for fut in futures:
+                fut.result()
+    except KeyboardInterrupt:
+        stop_event.set()
+    finally:
+        stop_event.set()
+        pool.clear()
+        if timer_thread is not None:
+            timer_thread.join(timeout=1.0)
+        try:
+            signal.signal(signal.SIGINT, prev_sigint)
+        except ValueError:
+            pass
 
     final_data = metrics.summary(fast=False)
     final_data.pop("last_event_code", None)
@@ -844,7 +902,6 @@ async def run_load_test(args: argparse.Namespace) -> dict[str, Any]:
     final_data["concurrency"] = concurrency
     final_data["warmup_sec"] = args.warmup
     final_data["ramp_up_sec"] = ramp_up
-    final_data["http2_enabled"] = use_http2
     final_data["respect_retry_after"] = respect_retry_after
     final_data["author"] = "TrionixDev"
     final_data["timestamp_utc"] = datetime.now(timezone.utc).isoformat()
@@ -853,11 +910,11 @@ async def run_load_test(args: argparse.Namespace) -> dict[str, Any]:
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="BasicDOS — Motor assíncrono de testes de carga HTTP/HTTPS (HTTP/2) — Made by TrionixDev."
+        description="BasicDOS — Motor de testes de carga HTTP/HTTPS com pool keep-alive — Made by TrionixDev."
     )
     parser.add_argument("url", nargs="?", help="URL alvo (ex.: https://exemplo.local/health)")
     parser.add_argument("-m", "--method", default="GET", help="Método HTTP (GET, POST, PUT, DELETE, HEAD)")
-    parser.add_argument("-c", "--concurrency", type=int, default=100, help="Concorrência máxima (padrão: 100)")
+    parser.add_argument("-c", "--concurrency", type=int, default=50, help="Concorrência máxima (padrão: 50)")
     parser.add_argument("-n", "--requests", type=int, default=0, help="Número total de pedidos (0 = sem limite)")
     parser.add_argument("-t", "--timeout", type=float, default=5.0, help="Timeout por pedido em seg (padrão: 5.0)")
     parser.add_argument("-d", "--duration", type=float, default=0.0, help="Duração máxima em seg (0 = até Ctrl+C)")
@@ -865,16 +922,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--ramp-up", type=float, default=0.0, help="Arranque gradual dos workers em seg (padrão: 0)")
     parser.add_argument("--max-rps", type=float, default=0.0, help="Limite global aproximado de RPS (0 = sem limite)")
     parser.add_argument(
-        "--http2",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Ativar/desativar HTTP/2 sobre HTTPS (padrão: ativado)",
-    )
-    parser.add_argument(
         "--respect-retry-after",
         action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Respeitar HTTP 429/503 e cabeçalho Retry-After com backoff (padrão: ativado)",
+        default=False,
+        help="Pausar automaticamente em HTTP 429/503 com Retry-After (padrão: desativado)",
     )
     parser.add_argument(
         "--max-error-rate",
@@ -907,15 +958,14 @@ def main() -> None:
         [
             args.url is not None,
             args.method != "GET",
-            args.concurrency != 100,
+            args.concurrency != 50,
             args.requests != 0,
             args.timeout != 5.0,
             args.duration != 0.0,
             args.warmup != 0.0,
             args.ramp_up != 0.0,
             args.max_rps != 0.0,
-            args.http2 is False,
-            args.respect_retry_after is False,
+            args.respect_retry_after is True,
             args.max_error_rate is not None,
             bool(args.header),
             args.bearer is not None,
@@ -934,7 +984,7 @@ def main() -> None:
         if not has_cli_flags:
             args = interactive_wizard()
 
-        result = asyncio.run(run_load_test(args))
+        result = run_load_test(args)
     except KeyboardInterrupt:
         if not args.quiet:
             console.print("\n[bold yellow]Interrompido pelo utilizador (Ctrl+C).[/]")

@@ -3,22 +3,21 @@
 ![Banner](banner.png)
 
 ![Python](https://img.shields.io/badge/python-3.10+-blue)
-![HTTPS](https://img.shields.io/badge/protocol-HTTPS%20%7C%20HTTP%2F2-brightgreen)
+![HTTPS](https://img.shields.io/badge/protocol-HTTP%20%7C%20HTTPS-brightgreen)
 ![UI](https://img.shields.io/badge/UI-Rich-magenta)
 ![License](https://img.shields.io/badge/license-MIT-yellow)
 
-Motor assíncrono de testes de carga **HTTP/HTTPS** com suporte a **HTTP/2**, pool de ligações keep-alive (reutilização TLS), fase de warmup, painel em tempo real com **`rich`** e exportação de relatórios em **JSON** e **CSV**.
+Motor de alta performance para testes de carga **HTTP/HTTPS** em Python com pool de ligações keep-alive (`urllib3.PoolManager` + `ThreadPoolExecutor`), fase de warmup, painel em tempo real com **`rich`** e exportação de relatórios em **JSON** e **CSV**.
 
 ---
 
 ## Funcionalidades
 
-- **Alta Performance em HTTPS & HTTP/2**: Utiliza `asyncio` + `httpx[http2]` com pool de ligações keep-alive e multiplexing HTTP/2, evitando handshakes TLS desnecessários.
+- **Alta Performance em HTTP & HTTPS**: Utiliza `urllib3.PoolManager` com reutilização de sockets/TLS (`Connection: keep-alive`) e streaming de chunks sem buffer em RAM, separado da thread da UI para nunca travar o painel.
 - **Métricas Completas em Tempo Real (`rich`)**: Total de pedidos, breakdown exato por código HTTP (`status_codes`), `2xx / 3xx / 4xx / 5xx`, timeouts, falhas de ligação/TLS, volume transferido (`MB` e `MB/s`), RPS atual, latência **`min / avg / max`** e percentis **`p50 / p95 / p99`**.
-- **Fase de Warmup (`--warmup`)**: Aquece as ligações TLS/HTTP2 antes de iniciar a contabilização das métricas finais.
-- **Autenticação Rápida**: Suporte nativo a `--bearer <token>` e `--basic-auth <user:pass>`.
-- **Assistente Interativo + Modo CLI / CI (`--quiet`)**: Corre `python main.py` para usar o menu numerado, ou usa flags com `--quiet` para integração em scripts e pipelines CI.
-- **Corpo via Ficheiro (`--data-file`) & Exportação (`-o` / `--csv`)**: Carrega payloads a partir de ficheiros e guarda relatórios em JSON ou anexa linhas em CSV para comparar execuções.
+- **Controlo de Carga**: Concorrência configurável (`-c`), número exato de pedidos (`-n` com `RequestBudget`), duração (`-d`), `--warmup`, `--ramp-up`, `--max-rps` e backoff opcional `--respect-retry-after`.
+- **Autenticação & Payloads**: Suporte nativo a `--bearer <token>`, `--basic-auth <user:pass>`, `-H` (headers personalizados), `--data` e `--data-file`.
+- **Modo Interativo + CLI / CI (`--quiet` & `--max-error-rate`)**: Corre `python main.py` para usar o menu numerado, ou integra em pipelines CI com saída JSON e verificação de SLO.
 
 ---
 
@@ -36,7 +35,7 @@ python -m venv .venv
 # Linux / macOS
 source .venv/bin/activate
 
-# Instalar dependências (inclui suporte HTTP/2)
+# Instalar dependências
 pip install -r requirements.txt
 ```
 
@@ -52,10 +51,10 @@ python main.py
 
 ### 2. Modo Linha de Comandos (CLI)
 
-**Teste HTTPS com HTTP/2, 3s de warmup, 30s de medição e 150 workers:**
+**Teste HTTPS durante 30 segundos com 100 workers e 3s de warmup:**
 
 ```bash
-python main.py https://meu-servidor.local/health -c 150 --warmup 3 -d 30
+python main.py https://meu-servidor.local/health -c 100 --warmup 3 -d 30
 ```
 
 **Teste autenticado com Bearer token, payload de ficheiro, modo silencioso e exportação CSV + JSON:**
@@ -63,7 +62,7 @@ python main.py https://meu-servidor.local/health -c 150 --warmup 3 -d 30
 ```bash
 python main.py https://api.meu-servidor.local/events \
   -m POST \
-  -c 100 \
+  -c 50 \
   -n 5000 \
   --max-rps 300 \
   --bearer "MEU_TOKEN" \
@@ -80,15 +79,14 @@ python main.py https://api.meu-servidor.local/events \
 | :--- | :--- | :--- |
 | `url` | URL alvo (se omitires esquema, usa `https://`) | *(interativo)* |
 | `-m`, `--method` | Método HTTP (`GET`, `POST`, `PUT`, `DELETE`, `HEAD`) | `GET` |
-| `-c`, `--concurrency` | Workers assíncronos simultâneos | `100` |
-| `-n`, `--requests` | Número total de pedidos (`0` = sem limite fixo) | `0` |
-| `-t`, `--timeout` | Timeout por pedido em segundos | `5.0` |
+| `-c`, `--concurrency` | Workers simultâneos no pool keep-alive | `50` |
+| `-n`, `--requests` | Número total exato de pedidos (`0` = sem limite fixo) | `0` |
+| `-t`, `--timeout` | Timeout de ligação/leitura por pedido em segundos | `5.0` |
 | `-d`, `--duration` | Duração máxima em segundos (`0` = até `Ctrl+C`) | `0.0` |
 | `--warmup` | Duração de aquecimento em segundos antes de medir | `0.0` |
 | `--ramp-up` | Arranque gradual dos workers em segundos | `0.0` |
 | `--max-rps` | Limite global aproximado de RPS (`0` = sem limite) | `0.0` |
-| `--http2` / `--no-http2` | Ativar ou desativar HTTP/2 sobre HTTPS | `--http2` |
-| `--respect-retry-after` | Pausar automaticamente em respostas `429/503` com `Retry-After` | `True` |
+| `--respect-retry-after` | Pausar automaticamente em respostas `429/503` com `Retry-After` | `False` |
 | `--max-error-rate` | Limite de taxa de erro (`0-100%`) para CI (código de saída `2`) | `None` |
 | `-H`, `--header` | Cabeçalho extra no formato `Chave:Valor` (repetível) | `[]` |
 | `--bearer` | Token Bearer para cabeçalho `Authorization` | `None` |
@@ -109,8 +107,6 @@ python main.py https://api.meu-servidor.local/events \
 pip install pytest
 pytest
 ```
-
-A configuração de testes está definida em `pyproject.toml` (podes também adicionar um workflow no GitHub Actions em `.github/workflows/ci.yml` com `python -m py_compile main.py && pytest`).
 
 ---
 
