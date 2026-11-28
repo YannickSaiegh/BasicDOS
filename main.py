@@ -3,10 +3,10 @@ import asyncio
 import base64
 import csv
 import importlib.util
+import itertools
 import json
 import os
 import signal
-import statistics
 import sys
 import time
 from collections import deque
@@ -277,7 +277,25 @@ class TokenBucketRateLimiter:
                 continue
 
 
-@dataclass
+class RequestBudget:
+    """Contador leve para garantir número exato de pedidos (-n) sem overshoot."""
+
+    __slots__ = ("remaining",)
+
+    def __init__(self, total: int) -> None:
+        self.remaining = total
+
+    def claim(self) -> bool:
+        if self.remaining <= 0:
+            return False
+        self.remaining -= 1
+        return True
+
+
+LIVE_PERCENTILE_WINDOW = 4_096
+
+
+@dataclass(slots=True)
 class Metrics:
     total_requests: int = 0
     success_2xx: int = 0
@@ -292,6 +310,9 @@ class Metrics:
     min_latency_ms: float | None = None
     max_latency_ms: float | None = None
     _latency_sum_ms: float = 0.0
+    _latency_count: int = 0
+    _cached_pct_key: tuple[int, bool] = (-1, False)
+    _cached_pct: tuple[float, float, float] = (0.0, 0.0, 0.0)
     latencies_ms: deque[float] = field(default_factory=lambda: deque(maxlen=MAX_LATENCY_SAMPLES))
     start_perf: float = field(default_factory=time.perf_counter)
     last_http_version: str = "-"
@@ -312,6 +333,9 @@ class Metrics:
         self.min_latency_ms = None
         self.max_latency_ms = None
         self._latency_sum_ms = 0.0
+        self._latency_count = 0
+        self._cached_pct_key = (-1, False)
+        self._cached_pct = (0.0, 0.0, 0.0)
         self.latencies_ms.clear()
         self.start_perf = time.perf_counter()
         self.last_event_code = "init"
@@ -320,6 +344,7 @@ class Metrics:
     def record_response(self, status_code: int, elapsed_ms: float, num_bytes: int, http_version: str) -> None:
         self.total_requests += 1
         self._latency_sum_ms += elapsed_ms
+        self._latency_count += 1
         self.latencies_ms.append(elapsed_ms)
         self.bytes_received += num_bytes
         self.status_codes[status_code] = self.status_codes.get(status_code, 0) + 1
@@ -362,31 +387,40 @@ class Metrics:
         self.last_event_code = "other_err"
         self.last_event_detail = msg.strip().splitlines()[0][:45] if msg.strip() else "Erro desconhecido"
 
-    def _percentiles_ms(self) -> tuple[float, float, float]:
-        samples = list(self.latencies_ms)
-        if not samples:
+    def _percentiles_ms(self, fast: bool = False) -> tuple[float, float, float]:
+        cache_key = (self._latency_count, fast)
+        if cache_key == self._cached_pct_key:
+            return self._cached_pct
+
+        n_total = len(self.latencies_ms)
+        if n_total == 0:
             return 0.0, 0.0, 0.0
 
-        sorted_lat = sorted(samples)
-        p50 = statistics.median(sorted_lat)
-        if len(sorted_lat) >= 2:
-            quantiles = statistics.quantiles(sorted_lat, n=100, method="inclusive")
-            p95 = quantiles[94]
-            p99 = quantiles[98]
+        if fast and n_total > LIVE_PERCENTILE_WINDOW:
+            samples = list(itertools.islice(self.latencies_ms, n_total - LIVE_PERCENTILE_WINDOW, n_total))
         else:
-            p95 = p99 = sorted_lat[0]
+            samples = list(self.latencies_ms)
+
+        samples.sort()
+        n = len(samples)
+        last_idx = n - 1
+        p50 = samples[int(0.50 * last_idx)]
+        p95 = samples[int(0.95 * last_idx)]
+        p99 = samples[int(0.99 * last_idx)]
+        self._cached_pct_key = cache_key
+        self._cached_pct = (p50, p95, p99)
         return p50, p95, p99
 
-    def summary(self) -> dict[str, Any]:
+    def summary(self, fast: bool = False) -> dict[str, Any]:
         elapsed = max(time.perf_counter() - self.start_perf, 1e-6)
         rps = self.total_requests / elapsed
         mb_received = self.bytes_received / (1024 * 1024)
         mb_per_sec = mb_received / elapsed
         success_rate = (self.success_2xx / self.total_requests * 100.0) if self.total_requests else 0.0
-        avg_ms = (self._latency_sum_ms / len(self.latencies_ms)) if self.latencies_ms else 0.0
+        avg_ms = (self._latency_sum_ms / self._latency_count) if self._latency_count else 0.0
         min_ms = self.min_latency_ms if self.min_latency_ms is not None else 0.0
         max_ms = self.max_latency_ms if self.max_latency_ms is not None else 0.0
-        p50_ms, p95_ms, p99_ms = self._percentiles_ms()
+        p50_ms, p95_ms, p99_ms = self._percentiles_ms(fast=fast)
 
         return {
             "total_requests": self.total_requests,
@@ -550,56 +584,55 @@ def build_ui(data: dict[str, Any], progress: Progress) -> Layout:
 
 async def worker_task(
     client: httpx.AsyncClient,
-    semaphore: asyncio.Semaphore,
     stop_event: asyncio.Event,
     warmup_done_event: asyncio.Event,
     metrics: Metrics,
     method: str,
     url: str,
-    body: str | None,
+    body: bytes | None,
     rate_limiter: TokenBucketRateLimiter | None,
-    max_requests: int,
+    budget: RequestBudget | None,
 ) -> None:
-    while not stop_event.is_set():
-        if warmup_done_event.is_set() and max_requests > 0 and metrics.total_requests >= max_requests:
-            stop_event.set()
-            break
+    perf_counter = time.perf_counter
+    is_stopped = stop_event.is_set
+    is_warmed = warmup_done_event.is_set
 
+    while not is_stopped():
         if rate_limiter is not None:
             await rate_limiter.acquire(stop_event)
-            if stop_event.is_set():
+            if is_stopped():
                 break
 
-        async with semaphore:
-            if stop_event.is_set() or (
-                warmup_done_event.is_set() and max_requests > 0 and metrics.total_requests >= max_requests
-            ):
+        if budget is not None and is_warmed():
+            if not budget.claim():
                 break
 
-            t0 = time.perf_counter()
-            try:
-                async with client.stream(method, url, content=body) as resp:
-                    payload = await resp.aread()
-                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
-                    if warmup_done_event.is_set():
-                        metrics.record_response(
-                            resp.status_code,
-                            elapsed_ms,
-                            len(payload),
-                            resp.http_version,
-                        )
-            except httpx.TimeoutException:
-                if warmup_done_event.is_set():
-                    metrics.record_timeout()
-            except httpx.ConnectError:
-                if warmup_done_event.is_set():
-                    metrics.record_conn_error()
-            except httpx.HTTPError as exc:
-                if warmup_done_event.is_set():
-                    metrics.record_other_error(str(exc))
-            except Exception as exc:
-                if warmup_done_event.is_set():
-                    metrics.record_other_error(str(exc))
+        t0 = perf_counter()
+        try:
+            async with client.stream(method, url, content=body) as resp:
+                num_bytes = 0
+                async for chunk in resp.aiter_raw():
+                    num_bytes += len(chunk)
+                elapsed_ms = (perf_counter() - t0) * 1000.0
+                if is_warmed():
+                    metrics.record_response(
+                        resp.status_code,
+                        elapsed_ms,
+                        num_bytes,
+                        resp.http_version,
+                    )
+        except httpx.TimeoutException:
+            if is_warmed():
+                metrics.record_timeout()
+        except httpx.ConnectError:
+            if is_warmed():
+                metrics.record_conn_error()
+        except httpx.HTTPError as exc:
+            if is_warmed():
+                metrics.record_other_error(str(exc))
+        except Exception as exc:
+            if is_warmed():
+                metrics.record_other_error(str(exc))
 
 
 async def run_load_test(args: argparse.Namespace) -> dict[str, Any]:
@@ -620,11 +653,13 @@ async def run_load_test(args: argparse.Namespace) -> dict[str, Any]:
         bearer=getattr(args, "bearer", None),
         basic_auth=getattr(args, "basic_auth", None),
     )
-    body = load_request_body(args.data, getattr(args, "data_file", None))
+    raw_body = load_request_body(args.data, getattr(args, "data_file", None))
+    body_bytes = raw_body.encode("utf-8") if raw_body is not None else None
     method = args.method.upper()
     concurrency = args.concurrency
     quiet = bool(getattr(args, "quiet", False))
     rate_limiter = TokenBucketRateLimiter(args.max_rps) if args.max_rps > 0 else None
+    budget = RequestBudget(args.requests) if args.requests > 0 else None
 
     use_http2 = bool(args.http2 and HAS_H2)
     if args.http2 and not HAS_H2 and not quiet:
@@ -644,8 +679,8 @@ async def run_load_test(args: argparse.Namespace) -> dict[str, Any]:
 
     limits = httpx.Limits(
         max_connections=concurrency,
-        max_keepalive_connections=min(concurrency, 200),
-        keepalive_expiry=30.0,
+        max_keepalive_connections=concurrency,
+        keepalive_expiry=60.0,
     )
     timeout = httpx.Timeout(args.timeout)
     metrics = Metrics()
@@ -664,8 +699,6 @@ async def run_load_test(args: argparse.Namespace) -> dict[str, Any]:
     )
     progress_task_id = progress.add_task(initial_desc, total=None)
 
-    semaphore = asyncio.Semaphore(concurrency)
-
     async with httpx.AsyncClient(
         headers=headers,
         limits=limits,
@@ -678,19 +711,20 @@ async def run_load_test(args: argparse.Namespace) -> dict[str, Any]:
             asyncio.create_task(
                 worker_task(
                     client,
-                    semaphore,
                     stop_event,
                     warmup_done_event,
                     metrics,
                     method,
                     url,
-                    body,
+                    body_bytes,
                     rate_limiter,
-                    args.requests,
+                    budget,
                 )
             )
             for _ in range(concurrency)
         ]
+
+        workers_done_task = asyncio.gather(*tasks, return_exceptions=True)
 
         async def lifecycle_timer() -> None:
             if args.warmup > 0:
@@ -711,22 +745,22 @@ async def run_load_test(args: argparse.Namespace) -> dict[str, Any]:
 
         try:
             if quiet:
-                await stop_event.wait()
+                await workers_done_task
             else:
-                with Live(build_ui(metrics.summary(), progress), console=console, refresh_per_second=12) as live:
-                    while not stop_event.is_set():
-                        live.update(build_ui(metrics.summary(), progress))
-                        await asyncio.sleep(0.1)
-                    live.update(build_ui(metrics.summary(), progress))
+                with Live(build_ui(metrics.summary(fast=True), progress), console=console, refresh_per_second=4) as live:
+                    while not stop_event.is_set() and not workers_done_task.done():
+                        live.update(build_ui(metrics.summary(fast=True), progress))
+                        await asyncio.sleep(0.25)
+                    live.update(build_ui(metrics.summary(fast=False), progress))
         except KeyboardInterrupt:
             stop_event.set()
         finally:
             stop_event.set()
             if timer_task is not None:
                 timer_task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+            await workers_done_task
 
-    final_data = metrics.summary()
+    final_data = metrics.summary(fast=False)
     final_data.pop("last_event_code", None)
     final_data["target"] = url
     final_data["method"] = method

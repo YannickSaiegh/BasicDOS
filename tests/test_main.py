@@ -112,6 +112,28 @@ def test_token_bucket_rate_limiter() -> None:
     assert asyncio.run(run()) == 3
 
 
+def test_request_budget_exact_claiming() -> None:
+    budget = main.RequestBudget(3)
+    assert budget.claim() is True
+    assert budget.claim() is True
+    assert budget.claim() is True
+    assert budget.claim() is False
+    assert budget.remaining == 0
+
+
+def test_metrics_fast_percentiles_and_cached_summary() -> None:
+    m = main.Metrics()
+    for i in range(1, 101):
+        m.record_response(200, float(i), 10, "HTTP/2")
+
+    s_fast = m.summary(fast=True)
+    s_full = m.summary(fast=False)
+    assert s_fast["p50_ms"] == s_full["p50_ms"]
+    assert s_full["p95_ms"] >= 94.0
+    assert s_full["p99_ms"] >= 98.0
+    assert s_full["avg_ms"] == 50.5
+
+
 def test_build_arg_parser_flags() -> None:
     parser = main.build_arg_parser()
     args = parser.parse_args(
