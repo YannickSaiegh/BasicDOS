@@ -199,6 +199,29 @@ def test_apdex_and_assertion_failures() -> None:
     assert s["apdex_score"] == round((1 + 0.5) / 4, 3)
 
 
+def test_env_expansion_and_compare_reports(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TEST_API_TOKEN", "tok-999")
+    cfg = tmp_path / "env_cfg.json"
+    cfg.write_text(json.dumps({"url": "https://api.local", "bearer": "${TEST_API_TOKEN}"}), encoding="utf-8")
+
+    parser = main.build_arg_parser()
+    cli_args = parser.parse_args(["--config", str(cfg)])
+    merged = main.load_config_overrides(str(cfg), cli_args, parser)
+    assert merged.bearer == "tok-999"
+
+    with pytest.raises(ValueError):
+        main.expand_env_vars("${MISSING_ENV_VAR_XYZ}")
+
+    baseline = {"rps": 100.0, "avg_ms": 50.0, "p95_ms": 80.0}
+    current = {"rps": 125.0, "avg_ms": 40.0, "p95_ms": 90.0}
+    rows = {r["metric"]: r for r in main.compare_reports(current, baseline)}
+    assert rows["rps"]["verdict"] == "improved"
+    assert rows["avg_ms"]["verdict"] == "improved"
+    assert rows["p95_ms"]["verdict"] == "regressed"
+    table = main.build_comparison_table(list(rows.values()))
+    assert table.row_count == 3
+
+
 def test_build_arg_parser_flags() -> None:
     parser = main.build_arg_parser()
     args = parser.parse_args(

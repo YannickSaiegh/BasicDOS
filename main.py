@@ -6,6 +6,7 @@ import itertools
 import json
 import math
 import os
+import re
 import signal
 import ssl
 import sys
@@ -248,6 +249,7 @@ def interactive_wizard() -> argparse.Namespace:
         respect_retry_after=False,
         max_error_rate=None,
         header=headers,
+        cookie=[],
         bearer=None,
         basic_auth=None,
         data=data,
@@ -255,6 +257,7 @@ def interactive_wizard() -> argparse.Namespace:
         follow_redirects=(follow_redirects_str == "true"),
         insecure=(insecure_str == "true"),
         quiet=False,
+        compare=None,
         output="load_report.json" if output_choice in {"json", "all"} else None,
         csv="load_report.csv" if output_choice in {"csv", "all"} else None,
         html="load_report.html" if output_choice in {"html", "all"} else None,
@@ -793,6 +796,64 @@ def export_markdown(path: Path, result: dict[str, Any]) -> None:
     path.write_text("\n".join(lines), encoding="utf-8")
 
 
+_ENV_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
+def expand_env_vars(value: Any) -> Any:
+    """Expande placeholders ${VAR} recursivamente usando variáveis de ambiente."""
+    if isinstance(value, str):
+        def _repl(match: re.Match[str]) -> str:
+            var_name = match.group(1)
+            if var_name not in os.environ:
+                raise ValueError(f"Variável de ambiente não definida em --config: {var_name}")
+            return os.environ[var_name]
+
+        return _ENV_PATTERN.sub(_repl, value)
+    if isinstance(value, list):
+        return [expand_env_vars(item) for item in value]
+    if isinstance(value, dict):
+        return {k: expand_env_vars(v) for k, v in value.items()}
+    return value
+
+
+def compare_reports(current: dict[str, Any], baseline: dict[str, Any]) -> list[dict[str, Any]]:
+    """Calcula diferenças absolutas e percentuais face a um relatório JSON de referência."""
+    specs = [
+        ("rps", "higher"),
+        ("success_rate_pct", "higher"),
+        ("apdex_score", "higher"),
+        ("ttfb_avg_ms", "lower"),
+        ("avg_ms", "lower"),
+        ("p95_ms", "lower"),
+        ("p99_ms", "lower"),
+    ]
+    rows: list[dict[str, Any]] = []
+    for key, better in specs:
+        if key not in current or key not in baseline:
+            continue
+        cur_val = float(current[key])
+        base_val = float(baseline[key])
+        delta = cur_val - base_val
+        pct = ((delta / base_val) * 100.0) if base_val != 0.0 else 0.0
+        if abs(delta) < 1e-9:
+            verdict = "same"
+        elif (better == "higher" and delta > 0) or (better == "lower" and delta < 0):
+            verdict = "improved"
+        else:
+            verdict = "regressed"
+        rows.append(
+            {
+                "metric": key,
+                "baseline": round(base_val, 3),
+                "current": round(cur_val, 3),
+                "delta": round(delta, 3),
+                "delta_pct": round(pct, 2),
+                "verdict": verdict,
+            }
+        )
+    return rows
+
+
 def load_config_overrides(
     config_path: str,
     args: argparse.Namespace,
@@ -809,9 +870,10 @@ def load_config_overrides(
     if not isinstance(raw, dict):
         raise ValueError("O ficheiro --config deve conter um objeto JSON.")
 
+    expanded = expand_env_vars(raw)
     defaults = vars(parser.parse_args([]))
     merged = vars(args).copy()
-    for key, val in raw.items():
+    for key, val in expanded.items():
         if key not in defaults or key == "config":
             raise ValueError(f"Chave desconhecida em --config: {key}")
         if merged.get(key) == defaults.get(key):
@@ -1096,6 +1158,12 @@ def run_load_test(args: argparse.Namespace) -> dict[str, Any]:
         bearer=getattr(args, "bearer", None),
         basic_auth=getattr(args, "basic_auth", None),
     )
+    cookies = getattr(args, "cookie", None) or []
+    if cookies:
+        cookie_str = "; ".join(c.strip() for c in cookies if c.strip())
+        if cookie_str:
+            existing = headers.get("Cookie")
+            headers["Cookie"] = f"{existing}; {cookie_str}" if existing else cookie_str
     if "Connection" not in headers and "connection" not in headers:
         headers["Connection"] = "keep-alive"
 
@@ -1258,6 +1326,27 @@ def run_load_test(args: argparse.Namespace) -> dict[str, Any]:
     return final_data
 
 
+def build_comparison_table(rows: list[dict[str, Any]]) -> Table:
+    table = Table(title="Comparação com Baseline", border_style="bright_yellow")
+    table.add_column("Métrica", style="bright_yellow")
+    table.add_column("Baseline", style="white", justify="right")
+    table.add_column("Atual", style="bold white", justify="right")
+    table.add_column("Delta", justify="right")
+
+    for r in rows:
+        verdict = r["verdict"]
+        sign = "+" if r["delta"] > 0 else ""
+        delta_txt = f"{sign}{r['delta']} ({sign}{r['delta_pct']}%)"
+        if verdict == "improved":
+            styled = f"[bold green]{delta_txt}[/]"
+        elif verdict == "regressed":
+            styled = f"[bold red]{delta_txt}[/]"
+        else:
+            styled = f"[dim]{delta_txt}[/]"
+        table.add_row(str(r["metric"]), str(r["baseline"]), str(r["current"]), styled)
+    return table
+
+
 def build_histogram_table(hist: list[dict[str, Any]]) -> Table:
     table = Table(title="Histograma de Latência", border_style="bright_yellow")
     table.add_column("Intervalo (ms)", style="cyan", justify="right")
@@ -1311,6 +1400,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Limite de taxa de erro (0-100%%) para CI; sai com código 2 se exceder",
     )
     parser.add_argument("-H", "--header", action="append", default=[], help="Cabeçalho extra 'Chave:Valor' (repetível)")
+    parser.add_argument("-b", "--cookie", action="append", default=[], help="Cookie 'nome=valor' para cabeçalho Cookie (repetível)")
     parser.add_argument("--bearer", default=None, help="Token Bearer para cabeçalho Authorization")
     parser.add_argument("--basic-auth", default=None, help="Credenciais Basic Auth no formato 'utilizador:password'")
     parser.add_argument("--data", default=None, help="Corpo do pedido (ex.: '{\"ping\":1}')")
@@ -1318,6 +1408,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--follow-redirects", action="store_true", help="Seguir redirecionamentos HTTP/HTTPS")
     parser.add_argument("--insecure", action="store_true", help="Desativar validação TLS/SSL (apenas testes locais)")
     parser.add_argument("-q", "--quiet", action="store_true", help="Modo silencioso sem painel interativo (ideal para CI)")
+    parser.add_argument("--compare", default=None, help="Comparar resultados com um ficheiro JSON de referência (baseline)")
     parser.add_argument("-o", "--output", default=None, help="Guardar resumo em ficheiro JSON")
     parser.add_argument("--csv", default=None, help="Guardar/anexar resumo em ficheiro CSV")
     parser.add_argument("--html", default=None, help="Guardar relatório visual autónomo em HTML")
@@ -1360,6 +1451,7 @@ def main() -> None:
             args.respect_retry_after is True,
             args.max_error_rate is not None,
             bool(args.header),
+            bool(args.cookie),
             args.bearer is not None,
             args.basic_auth is not None,
             args.data is not None,
@@ -1367,6 +1459,7 @@ def main() -> None:
             args.follow_redirects,
             args.insecure,
             args.quiet,
+            args.compare is not None,
             args.output is not None,
             args.csv is not None,
             args.html is not None,
@@ -1390,6 +1483,20 @@ def main() -> None:
         console.print(f"\n[bold red]Erro de I/O: {exc}[/]")
         sys.exit(1)
 
+    comparison_rows: list[dict[str, Any]] | None = None
+    if getattr(args, "compare", None):
+        base_path = Path(args.compare)
+        if not base_path.is_file():
+            console.print(f"\n[bold red]Erro: ficheiro --compare não encontrado: {args.compare}[/]")
+            sys.exit(1)
+        try:
+            baseline_data = json.loads(base_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            console.print(f"\n[bold red]Erro: JSON inválido em --compare: {exc}[/]")
+            sys.exit(1)
+        comparison_rows = compare_reports(result, baseline_data)
+        result["baseline_comparison"] = comparison_rows
+
     if args.quiet:
         print(json.dumps(result, ensure_ascii=False))
     else:
@@ -1399,7 +1506,7 @@ def main() -> None:
         summary_table.add_column("Valor", style="bold white")
 
         for key, val in result.items():
-            if key == "latency_histogram":
+            if key in {"latency_histogram", "baseline_comparison"}:
                 continue
             if key == "status_codes" and isinstance(val, dict):
                 formatted = ", ".join(f"{k}: {v}" for k, v in val.items()) or "-"
@@ -1412,6 +1519,10 @@ def main() -> None:
         if isinstance(hist, list) and hist:
             console.print()
             console.print(build_histogram_table(hist))
+
+        if comparison_rows:
+            console.print()
+            console.print(build_comparison_table(comparison_rows))
 
     if args.output:
         out_path = Path(args.output)

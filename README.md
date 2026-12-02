@@ -95,6 +95,7 @@ python main.py https://api.meu-servidor.local/events \
 | `--respect-retry-after` | Pausar automaticamente em respostas `429/503` com `Retry-After` | `False` |
 | `--max-error-rate` | Limite de taxa de erro (`0-100%`) para CI (código de saída `2`) | `None` |
 | `-H`, `--header` | Cabeçalho extra no formato `Chave:Valor` (repetível) | `[]` |
+| `-b`, `--cookie` | Cookie `nome=valor` para cabeçalho `Cookie` (repetível) | `[]` |
 | `--bearer` | Token Bearer para cabeçalho `Authorization` | `None` |
 | `--basic-auth` | Credenciais Basic Auth (`utilizador:password`) | `None` |
 | `--data` | Corpo do pedido HTTP | `None` |
@@ -102,6 +103,7 @@ python main.py https://api.meu-servidor.local/events \
 | `--follow-redirects` | Seguir redirecionamentos (`301/302/307`) | `False` |
 | `--insecure` | Desativar validação SSL/TLS (apenas testes locais) | `False` |
 | `-q`, `--quiet` | Modo silencioso sem painel interativo (saída JSON) | `False` |
+| `--compare` | Comparar resultados com um relatório JSON anterior (baseline) | `None` |
 | `-o`, `--output` | Guardar resumo final em ficheiro JSON | `None` |
 | `--csv` | Guardar/anexar resumo final em ficheiro CSV | `None` |
 | `--html` | Guardar relatório visual autónomo em HTML | `None` |
