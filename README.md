@@ -35,7 +35,7 @@ python -m venv .venv
 # Linux / macOS
 source .venv/bin/activate
 
-# Instalar dependências
+# Como Instalar dependências
 pip install -r requirements.txt
 ```
 
